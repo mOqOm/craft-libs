@@ -9,7 +9,9 @@
 //!    part never reaches the tool. One pass carries one phase; a click inside one pass reaches the tool as `press` then
 //!    `release`, and a press that moved past slop before it came up as `press`, `drag` and `release`: the tool decides
 //!    a drag from whether `drag` was called.
-//! 2. `takes(button, mods)` decides whether a button starts a gesture. A middle-button pan belongs to the canvas.
+//! 2. `takes(button, mods)` decides whether a button starts a gesture. On a canvas with a view a middle-button pan
+//!    belongs to the canvas; on a canvas without one the middle press is a tool press, and the canvas's wheel share
+//!    reaches [`CanvasTool::wheel`] before the pointer events.
 //! 3. Escape during a drag arrives as a cancelled press ([`PressCancel`]) and calls `cancel` once.
 //! 4. Keys the canvas holds as intents (arrows, Enter, Escape) go to `key` while the canvas has focus; a text part
 //!    inside the canvas takes its own keys before they are routed here. Enter and Escape carry Alt and Shift
@@ -97,7 +99,7 @@ use crate::canvas_controls::{SmartGuides, SmartLine};
 use crate::contract::{Component, Meta as _, Tooltip, tooltip};
 use crate::primitives::{ContentPainterCx, Draw, DrawEnv, PaintRecord};
 use crate::runtime::access::{self, Name, Role, SubDecl, SubNode};
-use crate::runtime::commands;
+use crate::runtime::commands::{self, FirePhase, FireSource};
 use crate::runtime::edit::next_gesture_id;
 use crate::runtime::env::{AppValues, Env, EnvValue, EnvView, Label};
 use crate::runtime::memory::{global, with_session};
@@ -477,6 +479,26 @@ fn held_momentary(ctx: &Context, canvas: Id, around: &commands::CommandChain, ho
     })
 }
 
+/// Ends a key's held command once neither the board nor the key that started it holds it down. While the board holds
+/// it, notes the board's key as that key, so a keymap change during the hold does not end it. A hold the board never
+/// named falls back to the command's bound keys.
+fn release_when_up(ctx: &Context, at: Id, around: &commands::CommandChain, down: &[Key], momentary: &mut Momentary) {
+    let Some(held) = momentary.key_held() else {
+        return;
+    };
+    if let Some(key) = commands::held_down(ctx, at, around, &held) {
+        momentary.note_key(key);
+        return;
+    }
+    let up = match momentary.held_key() {
+        Some(key) => !down.contains(&key),
+        None => !commands::bindings(ctx, &commands::CommandRef::from(held)).iter().any(|binding| down.contains(&binding.trigger.chord.key)),
+    };
+    if up {
+        momentary.fired(held, FirePhase::Release);
+    }
+}
+
 /// Space for canvas controls, sampled from the same real and injected held keys as `ToolContext::held`.
 pub(super) fn space_held(ctx: &Context) -> bool {
     keys::held(ctx).contains(&Key::Space)
@@ -606,8 +628,9 @@ impl<'m> ToolHost<'m> {
         let momentary_tool = match momentary.as_deref_mut() {
             Some(momentary) => {
                 for (command, event) in fired {
-                    momentary.fired(command, event.phase);
+                    momentary.fired_by(command, event.phase, event.source == FireSource::Key);
                 }
+                release_when_up(&ctx, pass.id, env.view().command_chain(), &down, momentary);
                 let injected = held_momentary(&ctx, pass.id, env.view().command_chain(), &holds, input.mods);
                 momentary.tool_holding(injected, navigates, input.mods, state.gesture.is_some())
             }
@@ -678,6 +701,15 @@ impl<'m> ToolHost<'m> {
             run.cancel(CancelReason::Dismissed);
             run.state.spent |= pass.press.phase.is_press();
         } else {
+            // A canvas without a view hands its wheel share to the tool, before the pointer events of the pass. The
+            // canvas took the share, so nothing else reads it: a tool that answers false leaves it unused.
+            if let Some(wheel) = pass.wheel {
+                let pointer = wheel.at.unwrap_or_else(|| rect.center());
+                run.call(None, |tool, cx| {
+                    cx.invert_wheel_zoom = pass.navigation.invert_wheel_zoom;
+                    tool.wheel(&wheel, pointer, cx)
+                });
+            }
             run.phase(&pass.press, &input);
             run.hover_outside(pass.id, &pass.press, &input);
             run.keys(&ctx, pass.id, env.direction.is_rtl());

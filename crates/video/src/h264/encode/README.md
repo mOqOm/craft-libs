@@ -49,14 +49,17 @@ for p in enc.flush() { /* ... */ }
   `let mut scan = FrameScan::new(&cfg)?;`, `scan.push(&frame)?` for every frame in the order they will be encoded
   (`push16`, `push_nv12`, `push_p010` for the other input types; each returns the input errors `encode` returns), then
   `enc.set_scan(&scan)?` before the first `encode` (`Error::InvalidConfig` for a scan of another picture size). The scan
-  reads only the luma plane, measures each frame on a half-resolution copy (its intra cost and its cost predicted from
-  the frame before, as the lookahead does; it places the I frames where the encoder will, every `keyint` frames and at
-  scene cuts, and weighs them as the rate model prices them, so that a still scene, whose I frames take most of its
-  bits, is planned their share) and keeps the copy of the last frame and one number per frame; past 131072
-  numbers neighbouring pairs merge (each then covering twice as many frames), so a scan of any length stays under a
-  megabyte besides that copy. One-pass `Cbr` and `Vbr` use it (see Rate control below); constant quality, constant QP,
-  both passes of two-pass encoding and an empty scan leave the stream as it is without one. Frames encoded past the
-  end of the scan are planned one budget each.
+  reads only the luma plane and measures each frame on a half-resolution copy (its intra cost and its cost predicted
+  from the frame before, as the lookahead does) and at full resolution (the detail the copy averages away). From these
+  it predicts the frame's size at eleven quantisers, QP 10 to 50: a macroblock costs what its cost exceeds a threshold
+  that doubles every 6 QP, so a calm block costs next to nothing at a coarse quantiser and a busy one about as much as
+  at a fine one. It places the I frames where the encoder will (every `keyint` frames and at scene cuts) and predicts
+  them by their intra cost and, with the macroblock tree, by how much of them the frames after them keep, so that a
+  still scene, whose I frames take most of its bits, is planned their share. It keeps the copy of the last frame and
+  eleven numbers per frame; past 131072 frames neighbouring pairs merge (each then covering twice as many frames), so a
+  scan of any length stays under six megabytes besides that copy. One-pass `Cbr` and `Vbr` use it (see Rate control
+  below); constant quality, constant QP, both passes of two-pass encoding and an empty scan leave the stream as it is
+  without one. Frames encoded past the end of the scan are planned one budget each.
 - `set_recon_capture(true)` + `take_recon()` expose the encoder's reconstructed pictures (used by the tests to
   prove encoder/decoder match): one byte per sample at 8 bits, two little-endian bytes above (`yuv420p10le`).
 
@@ -75,7 +78,7 @@ for p in enc.flush() { /* ... */ }
 | Entropy | CABAC (all I and cabac_init_idc 0 context tables, verified against the spec text) and CAVLC (all coeff_token/total_zeros/run_before tables, level escapes) |
 | Loop filter | normative deblocking (bS 0–4 incl. bi-predicted rules, 8x8-transform edges, chroma QP mapping) in the reconstruction loop, of frames, fields and MBAFF frames |
 | Mode decision | SATD + λ·bits for Speed/Balanced (in Balanced/Quality every P macroblock also has its intra candidate analysed; Speed only when the inter cost looks poor); Quality adds RD-lite (SSD + 0.7·λ·CABAC-estimated bits) between the best intra/inter/skip candidates, in P slices between every searched partition whose search cost is within an eighth of the lowest (each with its best transform size), P_Skip and intra. In B slices (Balanced/Quality) the macroblock chosen is coded B_Skip instead when the direct prediction without its residual costs less by that RD-lite cost |
-| Rate control | `Qp`, `Crf` (constant quality with I/P/B offsets), 1-pass ABR with complexity model (P and B-frames measured against the frames they are predicted from) + VBV (`Cbr`, 1-pass `Vbr`), spending ahead what the frames in the lookahead, calmer than the frames before them, are expected to leave unspent (or keeping back what busier ones will take), an I frame (with the macroblock tree) planned by what predicting the P frame after it costs, so it is coded as finely as that P frame would be, a whole-clip plan from an optional pre-scan (`FrameScan`): one-pass ABR then measures what it has spent against the share of the clip's budget the frames so far are to take, as their scanned complexities predict their sizes at one rate factor (planned above the VBV maximum rate in a busy scene as long as the buffer, refilled at that rate, stays above 0.3 of its size), instead of one budget a frame, counts the I and P frames' excesses and its correction horizon in the planned budget of the frames around, and leaves out the lookahead's credit, which the plan covers; closed-loop 2-pass VBR (the first pass holds one quantiser per GOP; the second plans the reference frames from their first-pass complexity and the B-frames from their references, and fits how frame sizes follow the quantiser as it goes); variance adaptive quantisation (`aq_strength`, 0.15 by default), lookahead scene-cut IDR insertion |
+| Rate control | `Qp`, `Crf` (constant quality with I/P/B offsets), 1-pass ABR with complexity model (P and B-frames measured against the frames they are predicted from) + VBV (`Cbr`, 1-pass `Vbr`), spending ahead what the frames in the lookahead, calmer than the frames before them, are expected to leave unspent (or keeping back what busier ones will take), an I frame (with the macroblock tree) planned by what predicting the P frame after it costs, so it is coded as finely as that P frame would be, a whole-clip plan from an optional pre-scan (`FrameScan`): one-pass ABR then measures what it has spent against the share of the clip's budget the frames so far are to take, as the scan predicts their sizes at the quantiser at which it predicts the clip takes its bitrate, the sizes of each second of frames to a power that grows from 0.2 at QP 25 or finer to 0.8 at QP 33 or coarser, so a busy scene is coded coarser than a calm one, and at coarse quantisers as two passes code it, a second at least 0.25 of the clip's mean and up to 0.45 as far as its size 8 QP finer reaches (planned above the VBV maximum rate in a busy scene as long as the buffer, refilled at that rate, stays above 0.3 of its size), instead of one budget a frame, counts the I and P frames' excesses and its correction horizon in the planned budget of the frames around, and leaves out the lookahead's credit, which the plan covers; closed-loop 2-pass VBR (the first pass holds one quantiser per GOP; the second plans the reference frames from their first-pass complexity and the B-frames from their references, and fits how frame sizes follow the quantiser as it goes); variance adaptive quantisation (`aq_strength`, 0.15 by default), lookahead scene-cut IDR insertion |
 | Macroblock tree | Balanced/Quality with `Crf`, `Cbr` and `Vbr`: a lookahead of a GOP (at most 48 pictures) finds, on half-resolution pictures, how each frame's 16x16 blocks are best predicted (intra, or from the frames each list will refer to); from the last frame back to the frame being coded, every block passes on to the blocks its vector covers the share of its own information and of what it passes on that prediction saves (1 − inter cost / intra cost); a block's QP is lowered by 2 · log2((intra cost + passed on) / intra cost), at most 9. Rate control counts the size this adds to each frame, and gives I, P and B-frames one quantiser (the tree codes the references finer) |
 | Threading | slice-parallel encoding (MB-row slices, `disable_deblocking_filter_idc = 2` with >1 slice so each slice is also deblocked in parallel), parallel half-sample interpolation and lookahead |
 
@@ -148,6 +151,15 @@ stream lands within 1.4% of its target (without: −6.5% to +1.3%; two passes: w
 the time of the one-pass encode (0.35 to 0.75 s for 288 and 400 frames, reading the frames from disk included); two
 passes take 2 to 2.5 times as long as one. On synthetic clips of two seconds of busy content and two of calm (`tests/it/h264_encode/scan.rs`),
 a scan gives the busy half 16 to 21% more bits, whichever half comes first.
+
+The table predates the scan's sizes at eleven quantisers. With them, on 1080p23.976 clips (`keyint` 24, VBR maxima
+11 and 30 Mbit/s, the scan placed as above), one pass with a scan at 8 Mbit/s went from 0.9 to 1.3 VMAF and 0.7 to
+0.9 dB of luma PSNR short of two passes to between 0.2 VMAF short and 0.3 above them and 0.04 to 0.2 dB short
+(old_town_cross and crowd_run in either order, and a third clip: 90.46 to 91.28 VMAF before, 91.71 to 92.36 after,
+91.43 to 92.59 with two passes); at 25 Mbit/s it is unchanged (within 0.06 VMAF, 0.05 to 0.11 dB more PSNR). At
+8 Mbit/s a 1080i29.97 clip went from 80.87 to 81.78 VMAF (two passes 82.30) and a 720p59.94 clip from 86.19 to
+87.70 (87.71). Every stream lands within 1.8% of its target; the scan takes 0.22 s for 288 1080p frames (0.15 s
+before), about 1.5% of the encode.
 
 Results on the synthetic content (moving gradient, grain noise, text-like edges, sub-pixel panning):
 

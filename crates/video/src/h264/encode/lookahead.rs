@@ -127,6 +127,23 @@ fn diamond(cur: &LowRes, p: &LowRes, x0: usize, y0: usize, starts: &[(i32, i32)]
     bmv
 }
 
+/// The intra cost of the 8x8 low-resolution block at (`x0`, `y0`) and the cheaper of it and its best inter cost against
+/// any of `refs`.
+fn block_cost(cur: &LowRes, refs: &[&LowRes], x0: usize, y0: usize) -> (u64, u64) {
+    let base = y0 * cur.w + x0;
+    let intra_c = intra_block(cur, x0, y0);
+    let mut block_inter = intra_c;
+    for p in refs {
+        // small diamond search on SAD, then SATD of the best
+        let (mx, my) = diamond(cur, p, x0, y0, &[], 8);
+        let x = (x0 as i32 + mx) as usize;
+        let y = (y0 as i32 + my) as usize;
+        let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + 8;
+        block_inter = block_inter.min(inter_c);
+    }
+    (intra_c, block_inter)
+}
+
 /// The frame's complexity against the frames it is predicted from: per 8x8 low-resolution block the cheaper of its
 /// intra cost and its best inter cost against any of `refs` (the intra cost alone without references).
 pub fn complexity(cur: &LowRes, refs: &[&LowRes]) -> Complexity {
@@ -136,24 +153,36 @@ pub fn complexity(cur: &LowRes, refs: &[&LowRes]) -> Complexity {
         let mut ci = 0u64;
         let mut cp = 0u64;
         for bx in 0..bw {
-            let (x0, y0) = (bx * 8, by * 8);
-            let base = y0 * cur.w + x0;
-            let intra_c = intra_block(cur, x0, y0);
-            ci += intra_c;
-            let mut block_inter = intra_c;
-            for p in refs {
-                // small diamond search on SAD, then SATD of the best
-                let (mx, my) = diamond(cur, p, x0, y0, &[], 8);
-                let x = (x0 as i32 + mx) as usize;
-                let y = (y0 as i32 + my) as usize;
-                let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + 8;
-                block_inter = block_inter.min(inter_c);
-            }
-            cp += block_inter;
+            let (i, b) = block_cost(cur, refs, bx * 8, by * 8);
+            ci += i;
+            cp += b;
         }
         (ci, cp)
     });
     Complexity { intra, inter }
+}
+
+/// The costs [`complexity`] sums, per 8x8 low-resolution block in raster order: its intra cost and the cheaper of it
+/// and its best inter cost.
+pub fn block_costs(cur: &LowRes, refs: &[&LowRes]) -> Vec<(u32, u32)> {
+    let bw = cur.w / 8;
+    let mut out = vec![(0u32, 0u32); bw * (cur.h / 8)];
+    let row = |by: usize, r: &mut [(u32, u32)]| {
+        for (bx, c) in r.iter_mut().enumerate() {
+            let (i, b) = block_cost(cur, refs, bx * 8, by * 8);
+            *c = (i.min(u64::from(u32::MAX)) as u32, b.min(u64::from(u32::MAX)) as u32);
+        }
+    };
+    #[cfg(feature = "threads")]
+    {
+        use rayon::prelude::*;
+        out.par_chunks_mut(bw.max(1)).enumerate().for_each(|(by, r)| row(by, r));
+    }
+    #[cfg(not(feature = "threads"))]
+    for (by, r) in out.chunks_mut(bw.max(1)).enumerate() {
+        row(by, r);
+    }
+    out
 }
 
 /// The intra cost of every 8x8 low-resolution block (one per macroblock), in raster order.

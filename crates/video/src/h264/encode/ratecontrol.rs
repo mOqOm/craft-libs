@@ -94,12 +94,203 @@ pub fn rate_term(cplx: f64) -> f64 {
     cplx.max(1.0).powf(QCOMP)
 }
 
-/// The term a one-pass I frame's size follows at a given rate factor, from its intra complexity and, with the
-/// macroblock tree, its `content` (see [`RateControl::curve_and_term`]).
-pub fn i_frame_term(intra: f64, content: Option<f64>) -> f64 {
-    match content {
-        Some(c) => intra.max(1.0) / c.max(1.0).powf(1.0 - QCOMP),
-        None => rate_term(intra),
+/// How many quantisers a whole-clip scan predicts each frame's size at: QP [`SCAN_QP0`] and every [`SCAN_QP_STEP`]
+/// above it.
+pub const SCAN_LEVELS: usize = 11;
+const SCAN_QP0: f64 = 10.0;
+const SCAN_QP_STEP: f64 = 4.0;
+
+/// A frame's (or a stretch of frames') size predicted at each of the scan's quantisers, in the units of the
+/// lookahead's costs (see [`scan_add_block`]).
+pub type ScanLevels = [f64; SCAN_LEVELS];
+
+/// How much a macroblock's detail at full resolution adds to its half-resolution intra cost, coded intra (see
+/// [`scan_add_block`]).
+const SCAN_DETAIL: f64 = 0.5;
+
+/// The cost below which a macroblock costs next to nothing at QP 30; it doubles every 6 QP, as the quantiser's step
+/// does. (Fitted with [`SCAN_DETAIL`] and the I frame's terms to constant-quality encodes of three 1080p clips at QP 26
+/// to 38: the predicted share of each second of a clip came within 8% (rms) of the coded one, and within 9 to 22% on a
+/// clip left out of the fit, where the half-resolution complexity alone came within 54%.)
+const SCAN_DEADZONE: f64 = 512.0;
+
+/// An I frame with the macroblock tree, coded as finely as the frames after it keep of it: its intra size times this,
+/// times its intra cost over its content's (at most [`SCAN_I_STILL_MOST`]) to the power [`SCAN_I_STILL`].
+const SCAN_I_SHARE: f64 = 0.5;
+const SCAN_I_STILL: f64 = 0.75;
+
+/// The most an I frame's intra cost over its content's counts for: in a still scene the content costs next to nothing,
+/// while the tree refines the I frame only so far. (Natural footage measured 1.6 to 8.3, frames shown twice included;
+/// a still synthetic picture under a little noise, far more, and unbounded it was planned its I frames many times
+/// over.)
+const SCAN_I_STILL_MOST: f64 = 16.0;
+
+/// The least budget a whole-clip plan gives a frame, averaged over about a second, as a share of the clip's mean (in
+/// the plan's measure, see [`ScanSizes::weights`]): the first share always, up to the second as far as the second's
+/// size predicted [`SCAN_FINER`] quantisers finer reaches. A scene the scan predicts to cost next to nothing at the
+/// clip's quantiser (a calm one, where a busy one is coded coarsely) costs something all the same, its frames'
+/// headers and vectors if nothing else, and more if it is calm only at that quantiser. (Planned next to nothing, a calm
+/// synthetic scene was coded at QP 51 over its plan, and one-pass rate control, which then could not bring the busy
+/// scene after it down to its plan in time, closed 29% under its target. With 0.25 alone, the calm end of a 1080i clip
+/// after a busy start was coded as coarsely as its start, where two passes coded it 2 QP finer: 0.5 VMAF less than one
+/// pass planned by complexity alone; with 0.45 0.9 more, a 720p59.94 clip 0.2 more and 1080p clips the same, but a
+/// synthetic clip that ends on a scene cheap at any quantiser could not spend its plan there and closed 7% under its
+/// target.)
+const SCAN_LEAST: (f64, f64) = (0.25, 0.45);
+
+/// How many of the scan's quantisers finer than the clip's (4 QP each) a scene's size is predicted at to see whether
+/// it can take the higher floor of [`SCAN_LEAST`].
+const SCAN_FINER: f64 = 2.0;
+
+/// How a stream's size follows its predicted size at a quantiser `qp` ([`ScanLevels`]): bits = predicted ·
+/// e^(SCAN_SIZE.0 + SCAN_SIZE.1 · (qp − 30)). (Fitted to the same encodes: within 13% at QP 26 to 34, 34% at 38. At
+/// 8 Mbit/s it put two of the clips within 0.3 QP of the mean QP two passes coded them at, the third 2.5 QP coarser.)
+const SCAN_SIZE: (f64, f64) = (-1.465, -0.041);
+
+/// How the bits of a whole-clip plan follow the sizes the scan predicts for its scenes at the quantiser the clip is
+/// planned at, `qp`: to a power, so the busy scenes are coded coarser than the calm ones. At coarse quantisers as two
+/// passes code them ([`QCOMP2`]), at fine ones far more evenly: there the busy scenes are already coded nearly
+/// transparently and more bits gain them little. (Three 1080p clips of a calm and a busy scene: at 8 Mbit/s, around QP
+/// 33, 0.8 measured up to 0.3 VMAF more than 0.6 or 1.0; at 25 Mbit/s, around QP 25, 0.8 measured 0.2 to 0.4 VMAF less
+/// than 0.2, and 0.2 as much as the plan before the size model, at up to 0.1 dB more PSNR.)
+fn scan_qcomp(qp: f64) -> f64 {
+    (0.2 + 0.075 * (qp - 25.0)).clamp(0.2, 0.8)
+}
+
+/// The cost of a macroblock coded intra, from its half-resolution intra cost and its full-resolution `detail`.
+pub fn scan_intra_cost(intra: f64, detail: f64) -> f64 {
+    intra + SCAN_DETAIL * detail
+}
+
+/// Add a macroblock of cost `cost` to the predicted sizes `acc`: at each quantiser, what its cost exceeds the
+/// threshold below which it quantises to next to nothing ([`SCAN_DEADZONE`]). A frame's size is far from its summed
+/// cost at a coarse quantiser: its calm blocks cost nothing there, while its busy ones still cost about their cost.
+pub fn scan_add_block(acc: &mut ScanLevels, cost: f64) {
+    for (j, a) in acc.iter_mut().enumerate() {
+        *a += (cost - scan_threshold(j as f64)).max(0.0);
+    }
+}
+
+/// [`SCAN_DEADZONE`] at the scan's quantiser `j` (fractional between them).
+fn scan_threshold(j: f64) -> f64 {
+    SCAN_DEADZONE * ((scan_qp(j) - 30.0) / 6.0).exp2()
+}
+
+/// The QP of the scan's quantiser `j` (fractional between them).
+fn scan_qp(j: f64) -> f64 {
+    SCAN_QP0 + SCAN_QP_STEP * j
+}
+
+/// The predicted sizes of an I frame of intra sizes `size` and intra cost `intra`: with the macroblock tree, by its
+/// `content` too, the cost of the frame after it predicted from it (a still scene keeps more of it, so it is coded
+/// finer and costs more).
+pub fn scan_i_frame(size: &ScanLevels, intra: f64, content: Option<f64>) -> ScanLevels {
+    let f = content.map_or(1.0, |c| SCAN_I_SHARE * (intra.max(1.0) / c.max(1.0)).min(SCAN_I_STILL_MOST).powf(SCAN_I_STILL));
+    size.map(|s| s * f)
+}
+
+/// The predicted size of `levels` at the scan's quantiser `j`, fractional between them (interpolated in its
+/// logarithm, at least `floor`).
+fn scan_size_at(levels: &[f64; SCAN_LEVELS], j: f64, floor: f64) -> f64 {
+    let j = j.clamp(0.0, (SCAN_LEVELS - 1) as f64);
+    let lo = (j.floor() as usize).min(SCAN_LEVELS - 1);
+    let hi = (lo + 1).min(SCAN_LEVELS - 1);
+    let (a, b) = (levels[lo].max(floor).ln(), levels[hi].max(floor).ln());
+    (a + (b - a) * (j - lo as f64)).exp()
+}
+
+/// How many bits a frame of predicted size 1 takes at the scan's quantiser `j` (see [`SCAN_SIZE`]).
+fn scan_bits(j: f64) -> f64 {
+    (SCAN_SIZE.0 + SCAN_SIZE.1 * (scan_qp(j) - 30.0)).exp()
+}
+
+/// The sizes a whole-clip scan predicted for its frames, from which one-pass rate control plans the clip.
+#[derive(Clone, Debug)]
+pub struct ScanSizes {
+    /// Each entry's summed predicted sizes, of `span` frames each (the last one fewer), `frames` in all.
+    levels: Vec<[f32; SCAN_LEVELS]>,
+    span: u64,
+    frames: u64,
+    /// The clip's summed predicted sizes at each of the scan's quantisers.
+    totals: [f64; SCAN_LEVELS],
+}
+
+impl ScanSizes {
+    /// The sizes of `levels`, `None` without entries or when they do not describe `frames` frames.
+    pub fn new(levels: Vec<[f32; SCAN_LEVELS]>, span: u64, frames: u64) -> Option<ScanSizes> {
+        let n = levels.len() as u64;
+        let full = n.checked_sub(1)?.checked_mul(span)?;
+        if span == 0 || frames <= full || frames - full > span {
+            return None;
+        }
+        let mut s = ScanSizes { levels, span, frames, totals: [0.0; SCAN_LEVELS] };
+        for e in 0..s.levels.len() {
+            let (l, k) = (s.entry(e), s.count(e));
+            for (t, x) in s.totals.iter_mut().zip(l) {
+                *t += x.max(k);
+            }
+        }
+        s.totals.iter().all(|t| t.is_finite()).then_some(s)
+    }
+
+    /// How many frames entry `e` covers.
+    fn count(&self, e: usize) -> f64 {
+        if e + 1 < self.levels.len() { self.span as f64 } else { (self.frames - (self.levels.len() as u64 - 1) * self.span) as f64 }
+    }
+
+    /// Entry `e`'s predicted sizes, each at least 0.
+    fn entry(&self, e: usize) -> [f64; SCAN_LEVELS] {
+        self.levels.get(e).map_or([0.0; SCAN_LEVELS], |l| l.map(|x| if x.is_finite() { f64::from(x).max(0.0) } else { 0.0 }))
+    }
+
+    /// The scan's quantiser (fractional between them) at which the clip is predicted to take `bits`.
+    fn level_for(&self, bits: f64) -> f64 {
+        // the clip's bits fall as the quantiser rises
+        let (mut lo, mut hi) = (0.0, (SCAN_LEVELS - 1) as f64);
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if scan_bits(mid) * scan_size_at(&self.totals, mid, 1.0) > bits {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// The weights of a plan at the scan's quantiser `j`, at `fps`: each entry's predicted size there, over the
+    /// predicted size of the second around it to the power 1 − [`scan_qcomp`]. The busy scenes then take less than
+    /// their size and the calm ones more, while the frames of a second keep their shares. (Compressed frame by frame,
+    /// the I frames of a still scene, which take most of its bits, gave the scene's bits to the busy one after it: 0.5
+    /// VMAF less at 8 Mbit/s, 1080p.)
+    fn weights(&self, j: f64, fps: f64) -> Vec<f64> {
+        let n = self.levels.len();
+        let count: Vec<f64> = (0..n).map(|e| self.count(e)).collect();
+        let half = ((fps / 2.0 / self.span as f64).round() as usize).max(1);
+        // each entry's predicted size at a quantiser, and the predicted size per frame of the second around it
+        let size_at = |j: f64| -> Vec<f64> { (0..n).map(|e| scan_size_at(&self.entry(e), j, count[e])).collect() };
+        let second_of = |size: &[f64]| -> Vec<f64> {
+            let (mut sum, mut cnt) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+            for e in 0..n {
+                sum[e + 1] = sum[e] + size[e];
+                cnt[e + 1] = cnt[e] + count[e];
+            }
+            (0..n)
+                .map(|e| {
+                    let (a, b) = (e.saturating_sub(half), (e + half + 1).min(n));
+                    ((sum[b] - sum[a]) / (cnt[b] - cnt[a]).max(1.0)).max(1.0)
+                })
+                .collect()
+        };
+        let size = size_at(j);
+        let second = second_of(&size);
+        let finer = second_of(&size_at(j - SCAN_FINER));
+        // what the plan gives each second: its size to the power `qc`, at least the floor of `SCAN_LEAST`
+        let qc = scan_qcomp(scan_qp(j));
+        let mean = (0..n).map(|e| second[e].powf(qc) * count[e]).sum::<f64>() / count.iter().sum::<f64>().max(1.0);
+        let (least, most) = (SCAN_LEAST.0 * mean, SCAN_LEAST.1 * mean);
+        // each entry by its share of its second
+        (0..n).map(|e| size[e] / second[e] * second[e].powf(qc).max(finer[e].powf(qc).min(most).max(least))).collect()
     }
 }
 
@@ -863,16 +1054,20 @@ impl RateControl {
         };
     }
 
-    /// One-pass ABR: plan the whole clip from a pre-scan's weights (summed per entry of `span` frames) of its `frames`
-    /// frames (see [`ScanPlan`]). Other rate controls, and a first pass, keep no plan.
-    pub fn set_scan(&mut self, weights: &[f64], span: u64, frames: u64) {
+    /// One-pass ABR: plan the whole clip from a pre-scan's predicted sizes (summed per entry of `span` frames) of its
+    /// `frames` frames: by their sizes at the quantiser at which the scan predicts the clip takes its bits (see
+    /// [`ScanSizes`] and [`ScanPlan`]). Other rate controls, and a first pass, keep no plan.
+    pub fn set_scan(&mut self, levels: Vec<[f32; SCAN_LEVELS]>, span: u64, frames: u64) {
         let RcKind::Abr { kbps } = self.kind else { return };
         if self.first_pass {
             return;
         }
         let bpf = f64::from(kbps) * 1000.0 / self.fps;
         let cap = (self.vbv_size > 0.0 && bpf > 0.0).then(|| PlanCap { rate: self.vbv_max_bits_per_frame / bpf, size: self.vbv_size / bpf });
-        self.plan = ScanPlan::new(weights, span, frames, self.fps, cap);
+        self.plan = ScanSizes::new(levels, span, frames).and_then(|sizes| {
+            let weights = sizes.weights(sizes.level_for(bpf * frames as f64), self.fps);
+            ScanPlan::new(&weights, span, frames, self.fps, cap)
+        });
     }
 
     /// Update after coding a frame with actual `bits`; `costs` and `boost` as in [`Self::frame_qp`].
@@ -1071,6 +1266,69 @@ mod tests {
     fn one_pass_spends_ahead_of_calm_frames_and_saves_for_busy_ones() {
         let (calm, like, busy) = (p_qp_with_lookahead(0.3), p_qp_with_lookahead(1.0), p_qp_with_lookahead(3.0));
         assert!(calm < like - 0.5 && busy > like + 0.5, "QP {calm:.2} with calm frames ahead, {like:.2} with like ones, {busy:.2} with busy ones");
+    }
+
+    /// A macroblock costs less at a coarser quantiser, nothing once its cost is under the threshold there.
+    #[test]
+    fn a_block_costs_less_at_a_coarser_quantiser() {
+        for cost in [100.0, 1_000.0, 3_000.0] {
+            let mut size = [0.0; SCAN_LEVELS];
+            scan_add_block(&mut size, cost);
+            assert!(size.windows(2).all(|p| p[1] <= p[0]) && size[0] <= cost, "{cost}: {size:?}");
+            assert!(size[0] > 0.0 && size[SCAN_LEVELS - 1] == 0.0, "{cost}: {size:?}");
+        }
+    }
+
+    /// The plan follows the sizes the scan predicts at the quantiser the clip's bitrate calls for: at a low bitrate the
+    /// calm scene's blocks quantise to next to nothing and the busy scene takes a larger share of the clip than at a
+    /// high one.
+    #[test]
+    fn a_scan_plan_weighs_scenes_by_their_size_at_the_bitrate() {
+        let frame = |cost: f64| {
+            let mut size = [0.0; SCAN_LEVELS];
+            for _ in 0..1_000 {
+                scan_add_block(&mut size, cost);
+            }
+            size
+        };
+        let (calm, busy) = (frame(600.0), frame(6_000.0));
+        let levels: Vec<[f32; SCAN_LEVELS]> = (0..48).map(|k| if k < 24 { calm } else { busy }.map(|x| x as f32)).collect();
+        let Some(sizes) = ScanSizes::new(levels, 1, 48) else { panic!("no sizes") };
+        let busy_share = |bits: f64| {
+            let w = sizes.weights(sizes.level_for(bits), 24.0);
+            w[24..].iter().sum::<f64>() / w.iter().sum::<f64>()
+        };
+        let (low, high) = (busy_share(16e6), busy_share(50e6));
+        assert!(high > 0.5 && low > high + 0.05, "the busy scene's share: {low:.3} at the low bitrate, {high:.3} at the high one");
+        // more bits put the clip at a finer quantiser
+        assert!(sizes.level_for(50e6) < sizes.level_for(16e6));
+        assert!(ScanSizes::new(Vec::new(), 1, 0).is_none() && ScanSizes::new(vec![calm.map(|x| x as f32)], 1, 2).is_none());
+    }
+
+    /// A scene that costs next to nothing at the clip's quantiser is planned the first floor when it costs next to nothing
+    /// at a finer one too, and more, up to the second floor, when it costs something there.
+    #[test]
+    fn a_calm_scene_is_planned_what_it_costs_a_little_finer() {
+        let frame = |cost: f64| {
+            let mut size = [0.0; SCAN_LEVELS];
+            for _ in 0..1_000 {
+                scan_add_block(&mut size, cost);
+            }
+            size.map(|x| x as f32)
+        };
+        // at QP 38 (level 7) both calm scenes cost nothing; at QP 30 only the second does
+        let calm_share = |calm: f64| {
+            let levels: Vec<[f32; SCAN_LEVELS]> = (0..96).map(|k| if k < 48 { frame(6_000.0) } else { frame(calm) }).collect();
+            let Some(sizes) = ScanSizes::new(levels, 1, 96) else { panic!("no sizes") };
+            let w = sizes.weights(7.0, 24.0);
+            w[60..].iter().sum::<f64>() / w[..36].iter().sum::<f64>()
+        };
+        let (cheap, finer) = (calm_share(20.0), calm_share(1_250.0));
+        // the clip's mean is about half the busy scene's, the calm one adding next to nothing to it
+        let floors = (SCAN_LEAST.0 / 2.0, SCAN_LEAST.1 / 2.0);
+        eprintln!("calm over busy: {cheap:.3} cheap at any quantiser, {finer:.3} not at a finer one; floors {floors:?}");
+        assert!((cheap / floors.0 - 1.0).abs() < 0.1, "cheap: {cheap:.3} against {:.3}", floors.0);
+        assert!((finer / floors.1 - 1.0).abs() < 0.1, "finer: {finer:.3} against {:.3}", floors.1);
     }
 
     /// A scan's plan gives frames budgets by their weights, the busy ones more, every frame's together the clip's; with

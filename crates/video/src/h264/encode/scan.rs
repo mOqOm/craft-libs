@@ -1,12 +1,13 @@
 //! A cheap whole-clip pre-scan: what each frame of a clip costs, measured before the clip is encoded, for one-pass
 //! rate control to plan its bits over the whole clip (see [`FrameScan`]).
 
-use super::lookahead::{self, LowRes};
-use super::{EncoderConfig, Error, GopRule, Nv12Frame, P010Frame, YuvFrame, YuvFrame16, ratecontrol, uses_tree};
+use super::lookahead::{self, Complexity, LowRes};
+use super::ratecontrol::{self, SCAN_LEVELS, ScanLevels};
+use super::{EncoderConfig, Error, GopRule, Nv12Frame, P010Frame, YuvFrame, YuvFrame16, uses_tree};
 
 /// The most entries a scan keeps. Past it, neighbouring entries are merged in pairs (each then covers twice as many
-/// frames), so a scan of any length holds at most this many numbers: one entry a frame up to 72 minutes at 30 frames
-/// a second, one per two frames up to 2.4 hours, and so on.
+/// frames), so a scan of any length holds at most this many entries of [`SCAN_LEVELS`] numbers: one entry a frame up
+/// to 72 minutes at 30 frames a second, one per two frames up to 2.4 hours, and so on.
 const MAX_ENTRIES: usize = 1 << 17;
 
 /// What a whole-clip pre-scan found each frame of a clip costs, for one-pass bitrate-targeted rate control
@@ -21,11 +22,14 @@ const MAX_ENTRIES: usize = 1 << 17;
 ///
 /// Feed every frame of the clip to [`FrameScan::push`] (or the push matching the frame type you encode with) in the
 /// order you will encode them, then give the scan to [`Encoder::set_scan`](super::Encoder::set_scan) before the first
-/// frame and encode as usual. The scan measures each frame on a half-resolution luma copy (its intra cost and its
-/// cost predicted from the frame before), a small fraction of the time encoding takes, and keeps only the copy of the
-/// last frame and one number per frame (fewer for very long clips: see the crate README). It places the I frames
-/// where the encoder will (every `keyint` frames and, with `scenecut`, at scene cuts), so a scene whose I frames
-/// take most of its bits, such as a still picture, is planned their share.
+/// frame and encode as usual. The scan measures each frame's luma, a small fraction of the time encoding takes: on a
+/// half-resolution copy its intra cost and its cost predicted from the frame before, as the encoder's lookahead does,
+/// and at full resolution the detail the copy averages away. From these it predicts the frame's size at a range of
+/// quantisers (a calm block costs next to nothing at a coarse one, a busy one about as much as at a fine one), and the
+/// plan follows the sizes at the quantiser at which the clip is predicted to take its bitrate. It keeps the copy of
+/// the last frame and eleven numbers per frame (fewer for very long clips: see the crate README). It places the I
+/// frames where the encoder will (every `keyint` frames and, with `scenecut`, at scene cuts), so a scene whose I
+/// frames take most of its bits, such as a still picture, is planned their share.
 ///
 /// ```no_run
 /// use craft_video::h264::{Encoder, EncoderConfig, FrameScan, RateControl, YuvFrame};
@@ -60,12 +64,13 @@ pub struct FrameScan {
     prev: Option<LowRes>,
     /// The display number of the last IDR frame.
     last_idr: u64,
-    /// An I frame's intra cost, until the frame after it gives its content.
-    pending: Option<f64>,
-    /// The summed weights of the frames of each entry (`span` frames each), and the open entry's sum and count.
-    entries: Vec<f32>,
+    /// An I frame's intra cost and predicted sizes, until the frame after it gives its content.
+    pending: Option<(f64, ScanLevels)>,
+    /// The summed predicted sizes of the frames of each entry (`span` frames each), and the open entry's sums and
+    /// count.
+    entries: Vec<[f32; SCAN_LEVELS]>,
     span: u64,
-    open: (f64, u64),
+    open: (ScanLevels, u64),
     frames: u64,
 }
 
@@ -117,7 +122,7 @@ impl FrameScan {
             pending: None,
             entries: Vec::new(),
             span: 1,
-            open: (0.0, 0),
+            open: ([0.0; SCAN_LEVELS], 0),
             frames: 0,
         })
     }
@@ -165,42 +170,56 @@ impl FrameScan {
     }
 
     fn push_luma(&mut self, luma: Luma, stride: usize) -> Result<(), Error> {
-        let cur = self.lowres(luma, stride)?;
-        let cplx = lookahead::complexity(&cur, &self.prev.iter().collect::<Vec<_>>());
+        let (cur, detail) = self.lowres(luma, stride)?;
+        let blocks = lookahead::block_costs(&cur, &self.prev.iter().collect::<Vec<_>>());
         self.prev = Some(cur);
+        // the costs the lookahead sums (see `lookahead::complexity`), so the I frames fall where the encoder puts them
+        let cplx =
+            blocks.iter().fold(Complexity::default(), |c, &(i, b)| Complexity { intra: c.intra + u64::from(i), inter: c.inter + u64::from(b) });
+        // The sizes the frame is predicted to take at each of the scan's quantisers, coded intra and as it is predicted
+        // from the frame before: a block coded intra by its intra cost and its detail, one predicted better than it is
+        // coded intra by its inter cost.
+        let (mut intra_size, mut inter_size) = ([0.0; SCAN_LEVELS], [0.0; SCAN_LEVELS]);
+        for (&(i, b), &d) in blocks.iter().zip(&detail) {
+            let coded_intra = ratecontrol::scan_intra_cost(f64::from(i), f64::from(d));
+            ratecontrol::scan_add_block(&mut intra_size, coded_intra);
+            ratecontrol::scan_add_block(&mut inter_size, if b < i { f64::from(b) } else { coded_intra });
+        }
         let display = self.frames;
         self.frames = self.frames.saturating_add(1);
         let (intra, inter) = (cplx.intra as f64, cplx.inter as f64);
-        // A frame's weight is the term its size follows at one rate factor in the encoder's rate model: an I frame's
-        // by its intra cost (and its content), any other's by its cost predicted from the frame before.
-        if let Some(i) = self.pending.take() {
-            self.record(ratecontrol::i_frame_term(i, Some(inter)));
+        // an I frame by its intra size (and, with the macroblock tree, how much of it the frames after it keep), any
+        // other by its size predicted from the frame before
+        if let Some((i, size)) = self.pending.take() {
+            self.record(&ratecontrol::scan_i_frame(&size, i, Some(inter)));
         }
         let idr = self.gop.is_idr(display, display.saturating_sub(self.last_idr), cplx);
         if idr {
             self.last_idr = display;
         }
         if self.intra_only || (idr && !self.by_content) {
-            self.record(ratecontrol::i_frame_term(intra, None));
+            self.record(&ratecontrol::scan_i_frame(&intra_size, intra, None));
         } else if idr {
-            self.pending = Some(intra);
+            self.pending = Some((intra, intra_size));
         } else {
-            self.record(ratecontrol::rate_term(inter));
+            self.record(&inter_size);
         }
         Ok(())
     }
 
-    /// Add one frame's weight, merging the entries in pairs when there are [`MAX_ENTRIES`].
-    fn record(&mut self, weight: f64) {
-        self.open.0 += weight;
+    /// Add one frame's predicted sizes, merging the entries in pairs when there are [`MAX_ENTRIES`].
+    fn record(&mut self, size: &ScanLevels) {
+        for (o, s) in self.open.0.iter_mut().zip(size) {
+            *o += s;
+        }
         self.open.1 += 1;
         if self.open.1 < self.span {
             return;
         }
-        self.entries.push(self.open.0 as f32);
-        self.open = (0.0, 0);
+        self.entries.push(self.open.0.map(|s| s as f32));
+        self.open = ([0.0; SCAN_LEVELS], 0);
         if self.entries.len() >= MAX_ENTRIES {
-            self.entries = self.entries.chunks(2).map(|p| p.iter().sum()).collect();
+            self.entries = self.entries.chunks(2).map(|p| std::array::from_fn(|j| p.iter().map(|e| e[j]).sum())).collect();
             self.span = self.span.saturating_mul(2);
         }
     }
@@ -210,24 +229,25 @@ impl FrameScan {
         (self.width, self.height)
     }
 
-    /// The summed weights of each entry, the open one last, and how many frames an entry covers (the last one fewer).
-    /// A last frame that is an I frame weighs its intra cost alone.
-    pub(super) fn weights(&self) -> (Vec<f64>, u64) {
-        let mut w: Vec<f64> = self.entries.iter().map(|&e| f64::from(e)).collect();
-        let (mut sum, mut n) = self.open;
-        if let Some(i) = self.pending {
-            sum += ratecontrol::i_frame_term(i, None);
-            n += 1;
+    /// The summed predicted sizes of each entry, the open one last, and how many frames an entry covers (the last one
+    /// fewer). A last frame that is an I frame is predicted by its intra size alone.
+    pub(super) fn levels(&self) -> (Vec<[f32; SCAN_LEVELS]>, u64) {
+        let mut done = self.clone();
+        if let Some((i, size)) = done.pending.take() {
+            done.record(&ratecontrol::scan_i_frame(&size, i, None));
         }
+        let (sum, n) = done.open;
         if n > 0 {
-            w.push(sum);
+            done.entries.push(sum.map(|s| s as f32));
         }
-        (w, self.span)
+        (done.entries, done.span)
     }
 
     /// The half-resolution luma of a picture, as the encoder's lookahead makes it of the macroblock-aligned picture
-    /// (the last column and row repeated): each sample the rounded mean of a 2x2 block, scaled to 8 bits.
-    fn lowres(&self, luma: Luma, stride: usize) -> Result<LowRes, Error> {
+    /// (the last column and row repeated): each sample the rounded mean of a 2x2 block, scaled to 8 bits. With it, the
+    /// detail of each macroblock the half resolution leaves out, in raster order: over its 2x2 blocks, the sum of the
+    /// absolute differences between their rows, between their columns and across them, at 8 bits.
+    fn lowres(&self, luma: Luma, stride: usize) -> Result<(LowRes, Vec<u32>), Error> {
         let (w, h) = (self.width, self.height);
         let fits = w > 0 && h > 0 && stride >= w && stride.checked_mul(h - 1).and_then(|n| n.checked_add(w)).is_some_and(|n| luma.len() >= n);
         if !fits {
@@ -239,32 +259,44 @@ impl FrameScan {
             Luma::Deep(_) | Luma::High(_) => bits - 8,
         };
         let max = (1u32 << bits) - 1;
-        let sample = |x: usize, y: usize| -> u32 {
+        let sample = |x: usize, y: usize| -> i32 {
             let i = y.min(h - 1) * stride + x.min(w - 1);
-            match luma {
+            let s = match luma {
                 Luma::Eight(p) => p.get(i).map_or(0, |&s| u32::from(s)),
                 Luma::Deep(p) => p.get(i).map_or(0, |&s| u32::from(s).min(max)),
                 Luma::High(p) => p.get(i).map_or(0, |&s| u32::from(s) >> (16 - bits)),
-            }
+            };
+            s as i32
         };
         let (lw, lh) = (w.div_ceil(16) * 8, h.div_ceil(16) * 8);
+        let bw = lw / 8;
         let mut data = vec![0u8; lw * lh];
-        let row = |y: usize, out: &mut [u8]| {
-            for (x, o) in out.iter_mut().enumerate() {
-                let s = sample(2 * x, 2 * y) + sample(2 * x + 1, 2 * y) + sample(2 * x, 2 * y + 1) + sample(2 * x + 1, 2 * y + 1);
-                *o = ((s + (2 << shift)) >> (2 + shift)).min(255) as u8;
+        let mut detail = vec![0u32; bw * (lh / 8)];
+        // eight rows of half-resolution samples and the detail of the macroblocks they cover
+        let rows = |by: usize, out: &mut [u8], det: &mut [u32]| {
+            for (r, line) in out.chunks_mut(lw).enumerate() {
+                let y = 8 * by + r;
+                for (x, o) in line.iter_mut().enumerate() {
+                    let (a, b) = (sample(2 * x, 2 * y), sample(2 * x + 1, 2 * y));
+                    let (c, d) = (sample(2 * x, 2 * y + 1), sample(2 * x + 1, 2 * y + 1));
+                    *o = (((a + b + c + d) as u32 + (2 << shift)) >> (2 + shift)).min(255) as u8;
+                    let haar = (a + b - c - d).unsigned_abs() + (a - b + c - d).unsigned_abs() + (a - b - c + d).unsigned_abs();
+                    if let Some(m) = det.get_mut(x / 8) {
+                        *m = m.saturating_add(haar >> shift);
+                    }
+                }
             }
         };
         #[cfg(feature = "threads")]
         {
             use rayon::prelude::*;
-            data.par_chunks_mut(lw).enumerate().for_each(|(y, r)| row(y, r));
+            data.par_chunks_mut(lw * 8).zip(detail.par_chunks_mut(bw.max(1))).enumerate().for_each(|(by, (r, d))| rows(by, r, d));
         }
         #[cfg(not(feature = "threads"))]
-        for (y, r) in data.chunks_mut(lw).enumerate() {
-            row(y, r);
+        for (by, (r, d)) in data.chunks_mut(lw * 8).zip(detail.chunks_mut(bw.max(1))).enumerate() {
+            rows(by, r, d);
         }
-        Ok(LowRes { w: lw, h: lh, data })
+        Ok((LowRes { w: lw, h: lh, data }, detail))
     }
 }
 
@@ -272,21 +304,42 @@ impl FrameScan {
 mod tests {
     use super::*;
 
-    /// A scan longer than [`MAX_ENTRIES`] frames keeps at most that many entries and still sums every frame's weight.
+    /// Detail the half resolution averages away (a checkerboard of single samples is flat there) still makes a frame
+    /// predicted larger than a flat one.
+    #[test]
+    fn a_scan_sees_detail_the_half_resolution_leaves_out() {
+        let (w, h) = (64usize, 64usize);
+        let size = |y: &[u8]| {
+            let cfg = EncoderConfig::new(w as u32, h as u32, 25, 1);
+            let mut scan = FrameScan::new(&cfg).unwrap_or_else(|e| panic!("{e}"));
+            let uv = vec![128u8; w * h / 4];
+            scan.push(&YuvFrame { y, u: &uv, v: &uv, y_stride: w, uv_stride: w / 2 }).unwrap_or_else(|e| panic!("{e}"));
+            scan.levels().0.first().map_or(0.0, |e| f64::from(e[0]))
+        };
+        let flat = vec![128u8; w * h];
+        let checker: Vec<u8> = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { 64 } else { 192 }).collect();
+        let (lo, hi) = (size(&flat), size(&checker));
+        assert!(hi > 10.0 * lo.max(1.0), "checkerboard {hi:.0}, flat {lo:.0}");
+    }
+
+    /// A scan longer than [`MAX_ENTRIES`] frames keeps at most that many entries and still sums every frame's sizes.
     #[test]
     fn a_long_scan_merges_its_entries_and_keeps_their_sum() {
         let cfg = EncoderConfig::new(16, 16, 25, 1);
         let mut scan = FrameScan::new(&cfg).unwrap_or_else(|e| panic!("{e}"));
         let n = 2 * MAX_ENTRIES as u64 + 5;
+        let size = |k: u64| -> ScanLevels { std::array::from_fn(|j| ((k % 7) as f64 + 1.0) * (j + 1) as f64) };
         for k in 0..n {
-            scan.record((k % 7) as f64 + 1.0);
+            scan.record(&size(k));
         }
         scan.frames = n;
-        let (w, span) = scan.weights();
+        let (w, span) = scan.levels();
         assert!(w.len() <= MAX_ENTRIES && span == 4, "{} entries of {span} frames", w.len());
-        let want: f64 = (0..n).map(|k| (k % 7) as f64 + 1.0).sum();
-        let got: f64 = w.iter().sum();
-        assert!((got / want - 1.0).abs() < 1e-4, "{got} against {want}");
+        for j in 0..SCAN_LEVELS {
+            let want: f64 = (0..n).map(|k| size(k)[j]).sum();
+            let got: f64 = w.iter().map(|e| f64::from(e[j])).sum();
+            assert!((got / want - 1.0).abs() < 1e-4, "level {j}: {got} against {want}");
+        }
         assert_eq!(scan.len(), n);
     }
 }

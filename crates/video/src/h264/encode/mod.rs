@@ -1085,8 +1085,8 @@ impl<P: Pixel> Core<P> {
         if scan.size() != (self.cfg.width as usize, self.cfg.height as usize) {
             return Err(Error::InvalidConfig("the scan was made for another picture size".into()));
         }
-        let (weights, span) = scan.weights();
-        self.rc.set_scan(&weights, span, scan.len());
+        let (levels, span) = scan.levels();
+        self.rc.set_scan(levels, span, scan.len());
         Ok(())
     }
 

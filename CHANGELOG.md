@@ -4,6 +4,13 @@ All crates share the workspace version. See [the versioning policy](docs/version
 
 ## Unreleased
 
+### craft-media: the program that is in the transport stream
+
+- `mpegts::open` reads the first program of the PAT whose PMT and video or audio packets are in the file. It read the
+  first program listed, so a recording that keeps the PAT of a whole multiplex but stores another of its programs
+  opened with no streams. A file whose first listed program has video or audio reads as before. `File::program` names
+  the program read, and a file with a PAT but no PMT has the warning "no program map table".
+
 ### craft-audio: AC-3 and E-AC-3 encoder quality
 
 - Short transforms only at onsets: the transient detector follows the encoder guidance of ETSI TS 102 366 §7.2.2

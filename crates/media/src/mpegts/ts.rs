@@ -257,7 +257,10 @@ impl EsState {
                 self.split.random_access();
             }
         }
-        self.split.feed(pos, bytes);
+        // a unit read from here gets this packet's payload as it is, unless the PES packet starts in
+        // it: the end of a header begun in an earlier packet counts in the unit's offset
+        let header = if pk.pusi { 0 } else { pk.payload.len().saturating_sub(bytes.len()) };
+        self.split.feed_after(pos, header, bytes);
     }
 }
 

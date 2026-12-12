@@ -1165,6 +1165,55 @@ fn adaptation_field_only_unit_start_keeps_the_pes_in_progress() {
     assert_eq!(f.read_unit(&mux.out, 0, 1).unwrap(), mp2_frame(1));
 }
 
+/// A PES header spread over two or three packets: the first packet has room for a few bytes of it
+/// only (an adaptation field fills the rest), or the header is longer than a packet (stuffing).
+/// The units that start in the packet the header ends in read back as written, the first one and
+/// those after it, and so do those that start later or go on in the next PES packet.
+#[test]
+fn units_after_a_pes_header_split_over_packets_read_back_whole() {
+    let pictures: Vec<Vec<u8>> = (0..4u16).map(|k| mpeg2_frame(if k == 0 { 1 } else { 2 }, k, false, 300 + 100 * k as usize)).collect();
+    let frames: Vec<Vec<u8>> = (0..12u8).map(adts_frame).collect();
+    let private: Vec<Vec<u8>> = (0..4u8).map(|k| vec![0x20 | k; 150 + 90 * usize::from(k)]).collect();
+    // several audio frames in a PES packet, the last of which ends in the next one
+    let audio = frames.concat();
+    let audio = [&audio[..250], &audio[250..577], &audio[577..903], &audio[903..]];
+    for m2ts in [false, true] {
+        for stuffing in [0usize, 200] {
+            // the bytes of the header in the first packet: the start code alone, the fixed part,
+            // all of it but a byte
+            for first in [3usize, 9, 13] {
+                let mut mux = TsMux::new(m2ts);
+                mux.psi(&[(0x02, 0x1011), (0x0F, 0x1100), (0x06, 0x1200)]);
+                let mut put = |pid: u16, stream_id: u8, pts: i64, payload: &[u8], alone: bool| {
+                    let mut packet = pes(stream_id, Some(pts), None, payload, false);
+                    packet[8] += stuffing as u8;
+                    packet.splice(14..14, std::iter::repeat_n(0xFF, stuffing));
+                    mux.packet(pid, true, &packet[..first]);
+                    // the payload starts in the packet the header ends in, or in the next one
+                    let (header, payload) = packet[first..].split_at(if alone { 14 + stuffing - first } else { 0 });
+                    for rest in header.chunks(184).chain(payload.chunks(184)) {
+                        mux.packet(pid, false, rest);
+                    }
+                };
+                for k in 0..4usize {
+                    put(0x1011, 0xE0, 3600 * k as i64, &pictures[k], k == 2);
+                    put(0x1100, 0xC0, 5760 * k as i64, audio[k], k == 2);
+                    put(0x1200, 0xBD, 3600 * k as i64, &private[k], k == 2);
+                }
+                let data = mux.out;
+                let f = open(&data).unwrap();
+                let what = format!("m2ts {m2ts}, {stuffing} stuffing bytes, {first} header bytes in the first packet");
+                for (stream, expected) in [&pictures, &frames, &private].into_iter().enumerate() {
+                    assert_eq!(f.streams[stream].units.len(), expected.len(), "{what}: stream {stream}");
+                    for (i, unit) in expected.iter().enumerate() {
+                        assert_eq!(&f.read_unit(&data, stream, i).unwrap(), unit, "{what}: stream {stream}, unit {i}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn oversized_unit_is_refused_without_reserving_it() {
     let f = File {

@@ -314,7 +314,8 @@ pub struct Unit {
     pub size: u32,
     /// TS: byte offset of the packet holding the first byte; PS: byte offset of its PES packet.
     pub(crate) pos: u64,
-    /// Offset of the first byte within that packet's elementary-stream payload.
+    /// Offset of the first byte within that packet's payload, after the PES header when that
+    /// starts in the packet (the end of a header begun in an earlier TS packet counts).
     pub(crate) offset: u32,
     /// MPEG-1/2 video: the picture's properties.
     pub picture: Option<PictureInfo>,

@@ -81,9 +81,12 @@ pub(crate) fn index_store() -> Option<Arc<dyn IndexStore>> {
 
 /// How much of the end of a file its key is made of (the start: what `open` read to sniff it).
 const TAIL_BYTES: u64 = 64 * 1024;
-/// The first bytes of a saved index: its form, version 2 (1 had no Opus, AV1 or MPEG-4 Part 2
-/// streams).
-const MAGIC: &[u8; 8] = b"CMTSIX02";
+/// The first bytes of a saved index: its version. Version 1 had no Opus, AV1 or MPEG-4 Part 2
+/// streams. Versions 2 to 4 have one form, but scans differ: version 2 gave no streams for a file
+/// without the first program its PAT lists, and units after a PES header split over packets that
+/// read back shifted; version 3 gave no streams for a program that the PAT lists after one
+/// forgotten at the limit of programs, and its keys left out the content version.
+const MAGIC: &[u8; 8] = b"CMTSIX04";
 /// The craft-media version that wrote a saved index: another version's scan may index a file
 /// differently, so its indexes are not used.
 const WRITER: &str = env!("CARGO_PKG_VERSION");

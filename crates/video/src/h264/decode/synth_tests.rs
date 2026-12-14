@@ -1317,12 +1317,17 @@ fn interlaced_sps(profile: u8) -> Vec<u8> {
 
 /// [`interlaced_sps`], with mb_adaptive_frame_field_flag set when `mbaff`.
 fn interlaced_sps_with(profile: u8, mbaff: bool) -> Vec<u8> {
+    interlaced_sps_frame_num_bits(profile, mbaff, 4)
+}
+
+/// [`interlaced_sps_with`] with a `frame_num_bits`-bit frame_num.
+fn interlaced_sps_frame_num_bits(profile: u8, mbaff: bool, frame_num_bits: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(profile as u32, 8);
     w.write_bits(0, 8);
     w.write_bits(30, 8);
     w.write_ue(0); // sps id
-    w.write_ue(0); // log2_max_frame_num - 4
+    w.write_ue(frame_num_bits - 4); // log2_max_frame_num - 4
     w.write_ue(0); // pic_order_cnt_type
     w.write_ue(0); // log2_max_pic_order_cnt_lsb - 4
     w.write_ue(4); // max_num_ref_frames
@@ -1447,6 +1452,53 @@ fn field_pictures_reference_fields_frames_and_pairs() {
     for cabac in [false, true] {
         for bottom_first in [false, true] {
             field_pair_then_frame_then_fields(cabac, bottom_first);
+        }
+    }
+}
+
+/// Decoding starts at field pictures with any frame_num too: at an I field whose frame's other field
+/// is predicted from it, and at a P field, which predicts from gray (D.2.8).
+#[test]
+fn decoding_starts_at_field_pictures_with_any_frame_num() {
+    let mut seed = 17;
+    let intra = pcm_field(&mut seed);
+    let skip = vec![None; FIELD_NMB];
+    let top = render_pcm(&intra, MB_W, FRAME_MB_H / 2);
+    let pair = weave(&top, &chroma_moved(&top, 2));
+    let n = MB_W * FRAME_MB_H;
+    let gray = (vec![128; n * 256], vec![128; n * 64], vec![128; n * 64]);
+    for cabac in [false, true] {
+        for (bits, frame_num) in [(4, 0), (4, 9), (4, 15), (8, 244), (16, 65535)] {
+            for (first, want) in [(&intra, &pair), (&skip, &gray)] {
+                let field = |n: u32, bottom: bool, poc_lsb: u32, mbs: &Vec<Option<Vec<u8>>>| {
+                    let frame_num = (frame_num + n) % (1 << bits);
+                    let (field, poc_lsb) = (Some(bottom), Some(poc_lsb));
+                    let mbs = mbs.clone();
+                    slice_nal(
+                        &Pic { frame_num, ref_idc: 2, field, poc_lsb, mbs, interlaced: true, frame_num_bits: bits, ..Default::default() },
+                        cabac,
+                    )
+                };
+                let stream = [
+                    interlaced_sps_frame_num_bits(77, false, bits),
+                    pps(cabac, false),
+                    field(0, false, 12, first),
+                    field(0, true, 13, &skip),
+                    field(1, false, 0, &skip),
+                    field(1, true, 1, &skip),
+                ]
+                .concat();
+                let what = format!("{bits}-bit frame_num {frame_num}, cabac {cabac}");
+                let mut dec = Decoder::with_threads(1);
+                let mut out = dec.decode(&stream, 0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                out.extend(dec.flush());
+                assert_eq!(dec.take_error(), None, "{what}");
+                assert_eq!(out.len(), 2, "{what}");
+                for (i, p) in out.iter().enumerate() {
+                    assert_eq!(p.structure, PictureStructure::FieldPair, "{what}: picture {i}");
+                    assert!((&p.y, &p.u, &p.v) == (&want.0, &want.1, &want.2), "{what}: picture {i} differs");
+                }
+            }
         }
     }
 }

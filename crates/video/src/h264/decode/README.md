@@ -19,7 +19,7 @@ oracles and fixture generators.
   `transform_8x8_mode`, scaling lists, slice groups parsed), SEI / AUD / filler skipped.
 - Slice header: all fields incl. reference list modification, prediction weight table and
   decoded reference picture marking. POC types 0, 1, 2. `frame_num` gap handling ("non-existing"
-  frames).
+  frames, with the order count of 8.2.5.2 for POC types 1 and 2).
 - Random access: decoding starts at any picture, IDR or not. The `frame_num` of the first one is where
   counting starts, so it is no gap. What refers to pictures from before the start is approximate: an
   inter slice with no reference picture at all predicts from a gray frame (D.2.8).
@@ -86,7 +86,7 @@ for (pts, access_unit) in access_units {
     }
 }
 for pic in dec.flush() { /* ... */ }
-if let Some(err) = dec.take_error() { /* error reported by a decoding thread */ }
+if let Some(err) = dec.take_error() { /* error reported by a decoding thread, or pictures decode / flush left out */ }
 
 // any supported format (4:2:0 / 4:2:2, 8 to 10 bits)
 for pic in dec.decode_pictures(access_unit, pts)? {
@@ -172,8 +172,8 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
   specification separately from the decoder's, and ffmpeg checks the field pairs. Inter field
   macroblocks with residual data, the remaining block categories and larger pictures are covered
   only by the ITU-T H.264 conformance bitstreams with field pictures. Those are not in the
-  repository; they were decoded outside it and compared with ffmpeg (the fixtures below are
-  progressive libx264 streams).
+  repository; they were decoded outside it and compared with ffmpeg (libx264, which makes the
+  fixtures below, codes no field pictures).
 - MBAFF (`slicedec.rs`, `synth_tests.rs`, `intra.rs`): Table 6-4 is transcribed row by row into a
   test and checked against `mbaff_neighbour` for every neighbour location, current macroblock
   and kind and availability of the neighbouring pairs, for luma and chroma. Synthetic MBAFF
@@ -182,10 +182,10 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
   parity) are checked exactly and against ffmpeg at 1 and 3 threads. Chroma DC prediction with
   only one half of the left column available (a field macroblock next to a frame pair with one
   inter macroblock under constrained intra prediction) has a unit test. Intra and inter
-  prediction with residual data, weighted prediction, direct modes and deblocking of MBAFF
-  frames are covered by the ITU-T conformance bitstreams with MBAFF (all 36 bit-exact against
-  ffmpeg at 1, 3 and 14 threads) and libx264 1080i and 576i MBAFF streams, decoded outside the
-  repository.
+  prediction with residual data, implicit weights, direct modes and deblocking of MBAFF frames
+  are covered by the `mbaff_*` and `high*_mbaff_*` fixtures below and, outside the repository, by
+  the ITU-T conformance bitstreams with MBAFF (all 42 in 4:2:0 and 4:2:2, 8 and 10 bits, bit-exact
+  against ffmpeg at 1, 3 and 16 threads) and libx264 1080i and 576i MBAFF streams.
 - High 4:2:2 and High 10 (`synth_tests.rs`): I_PCM macroblocks of 8, 9 and 10 bits (luma and
   chroma depths equal or not) in 4:2:2 and 4:2:0, alone and between skipped macroblocks, CAVLC
   and CABAC; 4:2:2 field pictures, top or bottom field first, skipped from the other field (no
@@ -197,7 +197,8 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
   in output order, the same pictures as decoding from its IDR picture.
 - Robustness: avcC input with pts round trip; randomly corrupted, truncated and garbage input never
   panics or deadlocks (single- and multi-threaded), also for 4:2:2 8- and 10-bit seeds (decoded
-  with `decode_pictures`).
+  with `decode_pictures`). libx264 codes no field pictures, so `hostile_field_pictures_never_panic`
+  (`synth_tests.rs`) damages a hand-built stream of them.
 - Conformance (`tests/it/conformance.rs`): every fixture is decoded single-threaded, with 3 threads
   and with every core, and compared byte-for-byte with `ffmpeg -f rawvideo -pix_fmt yuv420p` (the
   4:2:2 and High 10 fixtures through `decode_pictures`, against `yuv422p`, `yuv422p10le` or
@@ -246,6 +247,9 @@ encoder is unavailable.
 | slices4 | testsrc2+noise 352x288 | slices=4 (CABAC) |
 | keyint10 | testsrc2+noise 352x288 | keyint=10 |
 | open_gop | testsrc2+noise 352x288 | open-gop, keyint=12, bframes=3 |
+| mbaff_tff | testsrc2+noise, interlaced 352x288 | MBAFF top field first, b-pyramid, weightb, ref=3 |
+| mbaff_bff_cavlc_temporal | mandelbrot+noise, interlaced 352x288 | MBAFF bottom field first, CAVLC, temporal direct, slices=3 |
+| mbaff_constrained_intra | testsrc2+noise, interlaced 350x280 | MBAFF, constrained-intra, cqm=jvt, cropping |
 | constrained_intra | testsrc2+noise 352x288 | constrained-intra |
 | no8x8dct | testsrc2+noise 352x288 | 8x8dct=0 |
 | qp50 | testsrc2+noise 352x288 | QP 50 |
@@ -329,12 +333,14 @@ file (any supported format, samples above 8 bits as 16-bit little-endian); `H264
 
 The picture state is generic over the sample type (`pixel::Pixel`: `u8` keeps the 8-bit kernels,
 `u16` has its own inter-prediction and deblocking kernels with the bit depth's Clip1 bound), and a
-`pixel::PicFormat` (chroma format, two bit depths) travels with each picture, so the DPB, the
-reference windows and the output copy are not generic. `MbHeightC` (8 or 16) comes from the format;
+`pixel::PicFormat` (chroma format, two bit depths) travels with each picture, so the DPB and the
+frame storage (`RowBuf`) are not generic; the reference windows and the output copy are generic
+over the sample type and read the stored rows of either type. `MbHeightC` (8 or 16) comes from the format;
 `MbWidthC` is 8 throughout.
 
 4:4:4 would reuse the sample types, the bit-depth handling (QpBdOffset, Clip1, the 16-bit
-kernels, which are bounded for up to 14 bits) and the output path. It also needs `MbWidthC` 16,
+kernels; the transforms are bounded for up to 14 bits, but the deblocking lanes are `i16` and hold
+samples of up to 12 bits) and the output path. It also needs `MbWidthC` 16,
 and above all Cb and Cr decoded like luma (residual_luma per component with the CABAC block
 categories 6 to 13 and CAVLC nC from each component's own blocks, luma intra prediction and
 transforms per component, the luma deblocking filter on chroma edges),

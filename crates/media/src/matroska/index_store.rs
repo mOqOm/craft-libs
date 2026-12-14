@@ -12,22 +12,52 @@
 //! after the clusters) in the order it read them, and its warnings (damage found inside clusters,
 //! which an open from the store does not read). An open from the store reads the file's headers
 //! and those elements as the scan did and attaches the tables, so it gives the same
-//! [`super::MkvFile`] as a scan, its warnings too.
+//! [`super::MkvFile`] as a scan, its warnings too, as long as the source's content version (below)
+//! changes whenever its bytes do.
 //!
-//! A file is known by its length and by hashes of its first and last 64 KiB. A saved index ends
-//! with a checksum of all of it, so one damaged in the store is not used. Saved tables are also
-//! checked before they are used: every count against the bytes that hold it, every offset against
-//! the file's length, every cluster and sync index against its table, and a spread of the saved
-//! clusters must start with a Cluster ID in the file. Anything that does not fit is ignored and
-//! the file is scanned.
+//! A file is known by its length, hashes of its first and last 64 KiB, and the source's
+//! [`ByteSource::content_version`]: for a file on disk, its modification time and what else the
+//! file system changes on a write. An open does not read the blocks the saved tables describe
+//! (that would read what the scan reads), so an edit between those 64 KiB that keeps the length is
+//! seen only through the content version. A source without one (an in-memory buffer, a
+//! [`crate::source::ReadSeekSource`]) does not use the store: it is scanned at every open. An edit
+//! that keeps the length, the first and last 64 KiB and the content version (on Windows, a write
+//! that sets the modification time back) is not seen: an open then gives the tables saved before
+//! it.
+//!
+//! The same three tell one file from another; the store knows no path or name. Two sources that
+//! differ only between those 64 KiB and have the same content version are one file to it, and the
+//! second is given the tables of the first. A source of an app's own whose versions are not unique
+//! to the file (a revision number, a counter) must add to them what names the file (a path, an id).
+//!
+//! The content version is read again before saved tables are used: those of a file written
+//! while they were loaded are not, and the file is scanned as it is then. It is also read again
+//! after a scan, and the tables are saved only when it is the one the key was made from: the
+//! tables of a file written during the scan are not saved. With a store registered, a scan reads
+//! the file anew, not bytes kept from an earlier pass over the same source
+//! ([`super::Demuxer::build_index`] after an open without an index).
+//!
+//! A saved index ends with a checksum of all of it, so one damaged in the store is not used. Saved
+//! tables are also checked before they are used: every count against the bytes that hold it, the
+//! number of warnings against the most a scan keeps, every offset against the file's length, every
+//! cluster and sync index against its table, and every sample against its cluster. The first saved
+//! cluster must be the file's first, a spread of them must start with a Cluster ID in the file, and
+//! a spread of every track's samples must be frames of that track's blocks there. Anything that
+//! does not fit is ignored and the file is scanned.
 
 use std::sync::{Arc, OnceLock, RwLock};
 
+use super::demux::MAX_WARNINGS;
 use super::meta::ClusterInfo;
 use super::track::Sample;
 use crate::source::ByteSource;
 
 /// Where an app keeps Matroska indexes between runs (a directory, a database…).
+///
+/// A file is known by its length, hashes of its first and last 64 KiB and the source's
+/// [`ByteSource::content_version`]. A source without a content version (an in-memory buffer) does
+/// not use the store, and an edit that changes none of these is not seen. Two files that have all
+/// of these in common are one file to the store.
 pub trait IndexStore: Send + Sync {
     /// The index saved under `key`, when there is one.
     fn load(&self, key: &str) -> Option<Vec<u8>>;
@@ -54,18 +84,25 @@ pub(crate) fn index_store() -> Option<Arc<dyn IndexStore>> {
 
 /// How much of the start and of the end of a file its key is made of.
 const KEY_WINDOW: u64 = 64 * 1024;
-/// The first bytes of a saved index (format version 3: with the scan's warnings and a checksum).
-const MAGIC: &[u8; 8] = b"CMKVIX03";
+/// The first bytes of a saved index, with the version of its form in the last two. A change to what
+/// is saved raises it, and so does one to what a scan gives for the same bytes: tables saved under
+/// another version are not used. Version 4 is from a scan that reads an integer element over 8
+/// bytes as absent. Version 3 is from one that read its first 8, so it can hold other sample times.
+const MAGIC: &[u8; 8] = b"CMKVIX04";
 /// The seed of a saved index's checksum (FNV-1a of everything before it).
 const CHECK_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 /// The encoded size of a sample without its `addition`.
 const SAMPLE_BYTES: usize = 8 + 4 + 8 + 8 + 1 + 4 + 8 + 2;
 /// How many saved clusters are checked against the file (spread over the table).
 const CLUSTER_CHECKS: usize = 64;
+/// How many of each track's saved samples are checked against the file (spread over the table),
+/// besides the last.
+const SAMPLE_CHECKS: usize = 16;
 
-/// The key of the file `src` holds: its length and hashes of its first and last [`KEY_WINDOW`]
-/// bytes. `None` when those cannot be read.
-pub(crate) fn key_of<S: ByteSource + ?Sized>(src: &S) -> Option<String> {
+/// The key of the file `src` holds, whose [`ByteSource::content_version`] is `version`: its length,
+/// hashes of its first and last [`KEY_WINDOW`] bytes and that version. `None` when those bytes
+/// cannot be read: the store is not used then.
+pub(crate) fn key_of<S: ByteSource + ?Sized>(src: &S, version: &[u8]) -> Option<String> {
     let len = src.len();
     let head_len = usize::try_from(len.min(KEY_WINDOW)).ok()?;
     let mut head = vec![0u8; head_len];
@@ -73,9 +110,9 @@ pub(crate) fn key_of<S: ByteSource + ?Sized>(src: &S) -> Option<String> {
     let tail_start = len.saturating_sub(KEY_WINDOW);
     let mut tail = vec![0u8; usize::try_from(len - tail_start).ok()?];
     src.read_at(tail_start, &mut tail).ok()?;
-    let first = fnv1a(0xcbf2_9ce4_8422_2325, &[&head, &tail, &len.to_le_bytes()]);
-    let second = fnv1a(0x8422_2325_cbf2_9ce4 ^ len, &[&tail, &len.to_le_bytes(), &head]);
-    Some(format!("mkv1-{len:x}-{first:016x}{second:016x}"))
+    let first = fnv1a(0xcbf2_9ce4_8422_2325, &[&head, &tail, &len.to_le_bytes(), version]);
+    let second = fnv1a(0x8422_2325_cbf2_9ce4 ^ len, &[&tail, &len.to_le_bytes(), &head, version]);
+    Some(format!("mkv2-{len:x}-{first:016x}{second:016x}"))
 }
 
 /// FNV-1a (64-bit) of `parts` one after another, from `seed`.
@@ -193,6 +230,10 @@ pub(crate) fn decode(bytes: &[u8], len: u64) -> Option<Saved> {
         elements.push(position);
     }
     let count = r.count(4)?;
+    // a scan keeps this many and one entry saying the rest were dropped
+    if count > MAX_WARNINGS + 1 {
+        return None;
+    }
     let mut warnings = Vec::with_capacity(count);
     for _ in 0..count {
         let n = usize::try_from(r.u32()?).ok()?;
@@ -205,7 +246,7 @@ pub(crate) fn decode(bytes: &[u8], len: u64) -> Option<Saved> {
         let samples = r.count(SAMPLE_BYTES)?;
         let mut table = Vec::with_capacity(samples);
         for _ in 0..samples {
-            let s = sample(&mut r, len, clusters.len())?;
+            let s = sample(&mut r, len, &clusters)?;
             table.push(s);
         }
         let syncs = r.count(4)?;
@@ -222,8 +263,8 @@ pub(crate) fn decode(bytes: &[u8], len: u64) -> Option<Saved> {
     (r.at == bytes.len()).then_some(Saved { clusters, tracks, elements, warnings })
 }
 
-/// One saved sample, checked against a file `len` bytes long with `clusters` clusters.
-fn sample(r: &mut Reader<'_>, len: u64, clusters: usize) -> Option<Sample> {
+/// One saved sample, checked against a file `len` bytes long and its cluster in `clusters`.
+fn sample(r: &mut Reader<'_>, len: u64, clusters: &[ClusterInfo]) -> Option<Sample> {
     let offset = r.u64()?;
     let size = r.u32()?;
     let pts = r.i64()?;
@@ -238,9 +279,13 @@ fn sample(r: &mut Reader<'_>, len: u64, clusters: usize) -> Option<Sample> {
     } else {
         None
     };
-    let fits = offset.checked_add(u64::from(size)).is_some_and(|end| end <= len)
-        && block_offset < len
-        && usize::try_from(cluster).is_ok_and(|c| c < clusters)
+    let owner = clusters.get(usize::try_from(cluster).ok()?)?;
+    // the block is in the cluster, and the frame and the addition are in the block
+    let in_block = |at: u64, n: u32| at > block_offset && at.checked_add(u64::from(n)).is_some_and(|end| end <= owner.end);
+    let fits = block_offset >= owner.data_start
+        && block_offset < owner.end
+        && in_block(offset, size)
+        && addition.is_none_or(|(at, n)| in_block(at, n))
         && flags & !3 == 0;
     fits.then_some(Sample { offset, size, pts, duration, keyframe: flags & 1 != 0, cluster, block_offset, lace, addition })
 }
@@ -249,6 +294,13 @@ fn sample(r: &mut Reader<'_>, len: u64, clusters: usize) -> Option<Sample> {
 /// up to [`CLUSTER_CHECKS`] spread between them.
 pub(crate) fn clusters_to_check(count: usize) -> impl Iterator<Item = usize> {
     let step = (count / CLUSTER_CHECKS).max(1);
+    (0..count).step_by(step).chain(count.checked_sub(1))
+}
+
+/// Which of a track's `count` saved samples an open from the store checks against the file: up to
+/// [`SAMPLE_CHECKS`] spread over the table from the first, and the last.
+pub(crate) fn samples_to_check(count: usize) -> impl Iterator<Item = usize> {
+    let step = count.div_ceil(SAMPLE_CHECKS).max(1);
     (0..count).step_by(step).chain(count.checked_sub(1))
 }
 
@@ -348,6 +400,19 @@ mod tests {
         lost[1].cluster = 2;
         assert!(decode(&encode(&clusters, &[(1, &lost, &sync)], &[], &[], 10_000), 10_000).is_none());
         assert!(decode(&encode(&clusters, &[(1, &samples, &[5])], &[], &[], 10_000), 10_000).is_none());
+        // A sample whose block, frame or addition is in the file, but not in the sample's cluster.
+        let moved = |change: &dyn Fn(&mut Sample)| {
+            let mut moved = samples.clone();
+            change(&mut moved[1]);
+            decode(&encode(&clusters, &[(1, &moved, &sync)], &[], &[], 10_000), 10_000).is_none()
+        };
+        assert!(!moved(&|_| ()));
+        assert!(moved(&|s| s.block_offset = 5011), "a block before the cluster's data");
+        assert!(moved(&|s| (s.block_offset, s.offset, s.addition) = (9000, 9010, None)), "a block after the cluster");
+        assert!(moved(&|s| s.offset = 5015), "a frame before its block");
+        assert!(moved(&|s| s.size = 4000), "a frame past the cluster");
+        assert!(moved(&|s| s.addition = Some((120, 20))), "an addition in another cluster");
+        assert!(moved(&|s| s.addition = Some((8990, 20))), "an addition past the cluster");
         // A warning that is not UTF-8 (with a checksum that matches).
         let mut bad = encode(&clusters, &[(1, &samples, &sync)], &[40], &["ab".to_owned()], 10_000);
         let at = bad.windows(2).position(|w| w == b"ab").expect("the warning");
@@ -385,17 +450,22 @@ mod tests {
     }
 
     #[test]
-    fn the_key_follows_the_start_the_end_and_the_length() {
+    fn the_key_follows_the_start_the_end_the_length_and_the_content_version() {
         let file: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        let key = key_of(&file).expect("a key");
+        let key = key_of(&file, &[1]).expect("a key");
         let mut changed = file.clone();
         changed[10] ^= 1;
-        assert_ne!(key_of(&changed).expect("a key"), key);
+        assert_ne!(key_of(&changed, &[1]).expect("a key"), key);
         let mut changed = file.clone();
         changed[299_990] ^= 1;
-        assert_ne!(key_of(&changed).expect("a key"), key);
-        let mut longer = file;
+        assert_ne!(key_of(&changed, &[1]).expect("a key"), key);
+        // An edit between the first and last 64 KiB is seen only through the content version.
+        let mut changed = file.clone();
+        changed[150_000] ^= 1;
+        assert_eq!(key_of(&changed, &[1]).expect("a key"), key);
+        assert_ne!(key_of(&changed, &[2]).expect("a key"), key);
+        let mut longer = file.clone();
         longer.push(0);
-        assert_ne!(key_of(&longer).expect("a key"), key);
+        assert_ne!(key_of(&longer, &[1]).expect("a key"), key);
     }
 }

@@ -5,6 +5,7 @@
 //! references with a zero motion vector, and deblocking cannot modify samples at these QPs). The
 //! scan tests at the end code residual data and compare field pictures with progressive ones.
 
+use crate::frame::{Samples, VideoFrame};
 use crate::h264::decode::cabac::{Cabac, NEXT_STATE, RANGE_TAB_LPS};
 use crate::h264::decode::{ChromaFormat, DecodedPicture, Decoder, PictureStructure, Plane};
 use craft_media::bitstream::{BitWriter, escape_rbsp};
@@ -29,11 +30,21 @@ enum PocType {
 }
 
 fn sps(profile: u8, max_refs: u32, gaps: bool, poc: PocType) -> Vec<u8> {
-    sps_frame_num_bits(profile, max_refs, gaps, poc, 4)
+    sps_of(profile, max_refs, gaps, poc, (MB_W, MB_H), 0)
+}
+
+/// `sps` for pictures of `mb_w` x `mb_h` macroblocks whose crop leaves out the last `hidden`
+/// macroblock rows.
+fn sps_of(profile: u8, max_refs: u32, gaps: bool, poc: PocType, size: (usize, usize), hidden: usize) -> Vec<u8> {
+    sps_full(profile, max_refs, gaps, poc, size, hidden, 4)
 }
 
 /// `sps` with a `frame_num_bits`-bit frame_num; slices then set `Pic::frame_num_bits` to the same.
 fn sps_frame_num_bits(profile: u8, max_refs: u32, gaps: bool, poc: PocType, frame_num_bits: u32) -> Vec<u8> {
+    sps_full(profile, max_refs, gaps, poc, (MB_W, MB_H), 0, frame_num_bits)
+}
+
+fn sps_full(profile: u8, max_refs: u32, gaps: bool, poc: PocType, (mb_w, mb_h): (usize, usize), hidden: usize, frame_num_bits: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(profile as u32, 8);
     w.write_bits(0, 8);
@@ -57,11 +68,17 @@ fn sps_frame_num_bits(profile: u8, max_refs: u32, gaps: bool, poc: PocType, fram
     }
     w.write_ue(max_refs);
     w.write_bit(gaps);
-    w.write_ue(MB_W as u32 - 1);
-    w.write_ue(MB_H as u32 - 1);
+    w.write_ue(mb_w as u32 - 1);
+    w.write_ue(mb_h as u32 - 1);
     w.write_bit(true); // frame_mbs_only
     w.write_bit(true); // direct_8x8_inference
-    w.write_bit(false); // cropping
+    w.write_bit(hidden > 0); // cropping
+    if hidden > 0 {
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(8 * hidden as u32); // frame_crop_bottom_offset (in units of 2 luma lines)
+    }
     w.write_bit(false); // vui
     w.rbsp_trailing();
     nal(3, 7, &w.finish())
@@ -383,7 +400,7 @@ fn slice_nal(p: &Pic, cabac: bool) -> Vec<u8> {
         while !w.is_byte_aligned() {
             w.write_bit(true); // cabac_alignment_one_bit
         }
-        let mut e = Enc::new(26, if p.inter() { 0 } else { 3 });
+        let mut e = Enc::new(26 + p.qp_delta, if p.inter() { 0 } else { 3 });
         let skip = |i: usize| p.mbs[i].is_none();
         for (i, mb) in p.mbs.iter().enumerate() {
             let (x, y) = (i % MB_W, i / MB_W);
@@ -640,7 +657,8 @@ fn mmco5_picture_decodes_with_its_own_order_count() {
             let mut out = dec.decode(&stream, 0).unwrap();
             out.extend(dec.flush());
             assert!(dec.take_error().is_none());
-            assert_eq!(out.len(), 3);
+            // (the picture with MMCO 5 is output after all earlier ones, at POC 0)
+            assert_eq!(out.iter().map(|p| p.poc).collect::<Vec<_>>(), [0, 8, 0]);
             for (i, (p, e)) in out.iter().zip(expected.iter()).enumerate() {
                 assert!(p.y == e.0 && p.u == e.1 && p.v == e.2, "picture {i} differs (cabac={cabac}, threads={threads})");
             }
@@ -859,6 +877,156 @@ fn frame_num_gap_is_filled_when_the_sps_allows_gaps() {
     assert!(dec.take_error().is_none());
     assert_eq!(out.len(), 2);
     assert_eq!(dec.stats().frame_num_gaps, 1);
+}
+
+/// With POC type 1 a "non-existing" frame has order counts of its own (8.2.5.2, 8.2.1), which place
+/// it in the lists of a B picture (8.2.4.2.3). Pictures in decoding order: POC 0 (evicted by the
+/// gap), -2, 8, the missing frame at 12 and a B picture at 1, whose skipped macroblocks average
+/// list 0 (POC -2) and list 1 (POC 8). At order count 0 the missing frame would head list 0.
+#[test]
+fn a_frame_num_gap_takes_its_place_in_the_lists_of_a_b_picture() {
+    for cabac in [false, true] {
+        let mut seed = 23u32;
+        let mut pcm = || (0..NMB).map(|_| Some(random_mb(&mut seed))).collect::<Vec<_>>();
+        let (a, b, c) = (pcm(), pcm(), pcm());
+        let pics = [
+            Pic { idr: true, frame_num: 0, ref_idc: 3, poc_delta: Some(0), mbs: a.clone(), ..Default::default() },
+            Pic { frame_num: 1, ref_idc: 2, poc_delta: Some(-6), mbs: b.clone(), ..Default::default() },
+            Pic { frame_num: 2, ref_idc: 2, poc_delta: Some(0), mbs: c.clone(), ..Default::default() },
+            Pic { frame_num: 4, ref_idc: 0, poc_delta: Some(-8), b: true, mbs: vec![None; NMB], ..Default::default() },
+        ];
+        let mut stream = sps(77, 3, true, PocType::T1);
+        stream.extend(pps(cabac, false));
+        for p in &pics {
+            stream.extend(slice_nal(p, cabac));
+        }
+        let (pa, pb, pc) = (render(&a, None), render(&b, None), render(&c, None));
+        let avg = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(&p, &q)| (u16::from(p) + u16::from(q)).div_ceil(2) as u8).collect::<Vec<_>>();
+        let bi = (avg(&pb.0, &pc.0), avg(&pb.1, &pc.1), avg(&pb.2, &pc.2));
+        let name = if cabac { "synth_gap_poc1_cabac" } else { "synth_gap_poc1_cavlc" };
+        let expected = [pb, pa, bi, pc];
+        cross_check_ffmpeg(&stream, &expected, name);
+        for threads in [1, 3] {
+            let mut dec = Decoder::with_threads(threads);
+            let mut out = dec.decode(&stream, 0).unwrap();
+            out.extend(dec.flush());
+            assert!(dec.take_error().is_none());
+            assert_eq!(dec.stats().frame_num_gaps, 1);
+            assert_eq!(out.iter().map(|p| p.poc).collect::<Vec<_>>(), [-2, 0, 1, 8]);
+            for (p, e) in out.iter().zip(&expected) {
+                assert!(p.y == e.0 && p.u == e.1 && p.v == e.2, "picture {} differs (cabac={cabac}, threads={threads})", p.poc);
+            }
+        }
+    }
+}
+
+/// A picture whose reference marking fails is still "the previous reference picture in decoding
+/// order" of 8.2.1.1 and 7.4.3, so the next picture keeps the order count and the frame_num its
+/// encoder meant: POC 12 after pic_order_cnt_lsb 6 (it would be -4 after the IDR picture's 0), no gap.
+#[test]
+fn a_picture_whose_marking_fails_still_precedes_the_next_one() {
+    let mut seed = 31u32;
+    let mut pcm = || (0..NMB).map(|_| Some(random_mb(&mut seed))).collect::<Vec<_>>();
+    let pics = [
+        Pic { idr: true, frame_num: 0, ref_idc: 3, poc_lsb: Some(0), mbs: pcm(), ..Default::default() },
+        // MMCO 6 without a MaxLongTermFrameIdx
+        Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(6), mmcos: vec![(6, 0, 0)], mbs: pcm(), ..Default::default() },
+        Pic { frame_num: 2, ref_idc: 2, poc_lsb: Some(12), mbs: pcm(), ..Default::default() },
+    ];
+    let mut dec = Decoder::with_threads(1);
+    dec.decode(&[sps(77, 2, false, PocType::T0), pps(false, false)].concat(), 0).unwrap();
+    let mut out = dec.decode(&slice_nal(&pics[0], false), 0).unwrap();
+    assert!(dec.decode(&slice_nal(&pics[1], false), 1).is_err(), "the marking fails");
+    out.extend(dec.decode(&slice_nal(&pics[2], false), 2).unwrap());
+    out.extend(dec.flush());
+    assert_eq!(out.iter().map(|p| (p.pts, p.poc)).collect::<Vec<_>>(), [(0, 0), (2, 12)]);
+    assert_eq!(dec.stats().frame_num_gaps, 0);
+}
+
+/// A frame holds at most 16 reference indices a list, but num_ref_idx_l1_default_active_minus1 of
+/// its PPS may go up to 31 (7.4.2.2, for field pictures), and only a B slice must override it
+/// (7.4.3): a P frame without an override decodes.
+#[test]
+fn a_p_frame_ignores_the_list_1_default_of_its_pps() {
+    let mut w = BitWriter::new();
+    w.write_ue(0);
+    w.write_ue(0);
+    w.write_bit(false); // entropy_coding_mode
+    w.write_bit(false);
+    w.write_ue(0); // slice groups
+    w.write_ue(0); // num_ref_idx_l0_default_active_minus1
+    w.write_ue(31); // num_ref_idx_l1_default_active_minus1
+    w.write_bit(false); // weighted_pred
+    w.write_bits(0, 2); // weighted_bipred_idc
+    w.write_se(0); // pic_init_qp - 26
+    w.write_se(0);
+    w.write_se(0); // chroma_qp_index_offset
+    w.write_bit(true); // deblocking_filter_control_present
+    w.write_bit(false);
+    w.write_bit(false);
+    w.rbsp_trailing();
+    let (head, ps) = skip_stream(1);
+    let pictures = decode_all(&[head.clone(), ps[0].clone()].concat(), 1);
+    let stream = [head, nal(3, 8, &w.finish()), ps[0].clone()].concat();
+    cross_check_ffmpeg(&stream, &pictures, "synth_l1_default_32");
+    assert!(decode_all(&stream, 1) == pictures);
+}
+
+/// When a damaged picture comes out, its error is there for [`Decoder::take_error`], also with
+/// worker threads: a caller that flushes and then asks misses none.
+#[test]
+fn the_error_of_a_picture_is_there_when_it_comes_out() {
+    let (head, _) = skip_stream(0);
+    let mut w = BitWriter::new();
+    slice_header(&mut w, &Pic { frame_num: 1, ref_idc: 2, mbs: vec![None; NMB], ..Default::default() }, false);
+    w.write_ue(1); // mb_skip_run
+    w.write_ue(31); // no mb_type (Table 7-13)
+    w.rbsp_trailing();
+    // (the next IDR picture sends the damaged one out)
+    let damaged = [nal(2, 1, &w.finish()), head.clone()].concat();
+    let mut dec = Decoder::with_threads(3);
+    for _ in 0..3000 {
+        dec.reset();
+        dec.decode(&head, 0).unwrap();
+        // (a call without data returns the pictures finished so far, without waiting)
+        let mut got = dec.decode(&damaged, 1);
+        while got.as_ref().is_ok_and(|pics| pics.iter().all(|p| p.pts != 1)) {
+            got = dec.decode(&[], 1);
+        }
+        let err = got.err().or_else(|| dec.take_error()).map(|e| e.to_string());
+        assert!(err.as_ref().is_some_and(|e| e.contains("mb_type")), "{err:?}");
+    }
+}
+
+/// With many pictures waiting, one comes out that a worker still decodes. Its error is there then
+/// too, also from the rows that the crop leaves out.
+#[test]
+fn the_error_of_hidden_rows_is_there_when_the_picture_comes_out() {
+    let (mb_w, mb_h) = (4, 100);
+    let n = mb_w * mb_h;
+    let mut seed = 37u32;
+    let mut idr =
+        |mbs| slice_nal(&Pic { idr: true, ref_idc: 3, poc_delta: Some(0), mbs: vec![Some(random_mb(&mut seed)); mbs], ..Default::default() }, false);
+    let p = |frame_num, poc_delta| Pic { frame_num, ref_idc: 2, poc_delta: Some(poc_delta), mbs: vec![None; n], ..Default::default() };
+    // (one macroblock row of 100 is visible)
+    let mut head = [sps_of(66, 1, false, PocType::T1, (mb_w, mb_h), mb_h - 1), pps(false, false), idr(n)].concat();
+    head.extend((1..11).flat_map(|k| slice_nal(&p(k, 0), false)));
+    // the last picture before the next IDR picture, but the first one in output order (POC -6)
+    let mut w = BitWriter::new();
+    slice_header(&mut w, &p(11, -50), false);
+    w.write_ue(n as u32 - 1); // mb_skip_run
+    w.write_ue(31); // no mb_type (Table 7-13)
+    w.rbsp_trailing();
+    let damaged = [nal(2, 1, &w.finish()), idr(1)].concat();
+    let mut dec = Decoder::with_threads(3);
+    for _ in 0..50 {
+        dec.reset();
+        assert!(dec.decode(&head, 0).unwrap().is_empty());
+        let got = dec.decode(&damaged, 1);
+        assert!(got.as_ref().map_or(true, |pics| pics.first().is_some_and(|p| p.poc == -6)), "the damaged picture waits");
+        let err = got.err().or_else(|| dec.take_error()).map(|e| e.to_string());
+        assert!(err.as_ref().is_some_and(|e| e.contains("mb_type")), "{err:?}");
+    }
 }
 
 /// The shared sets and the first pictures of a stream cut at an I picture that is not an IDR
@@ -1163,7 +1331,7 @@ fn interlaced_sps_frame_num_bits(profile: u8, mbaff: bool, frame_num_bits: u32) 
     w.write_ue(0); // pic_order_cnt_type
     w.write_ue(0); // log2_max_pic_order_cnt_lsb - 4
     w.write_ue(4); // max_num_ref_frames
-    w.write_bit(false); // gaps
+    w.write_bit(true); // gaps_in_frame_num_value_allowed_flag
     w.write_ue(MB_W as u32 - 1);
     w.write_ue(FRAME_MB_H as u32 / 2 - 1); // pic_height_in_map_units_minus1 (field rows)
     w.write_bit(false); // frame_mbs_only_flag
@@ -1371,6 +1539,90 @@ fn a_lone_field_is_output_with_its_lines_repeated() {
             &[PictureStructure::TopField, PictureStructure::Frame],
             None,
         );
+    }
+}
+
+/// Missing frames are inferred only where frame_num jumps (8.2.5.2), never between the two fields of a
+/// frame, which share their frame_num: in a stream that allows gaps every field pair stays whole. In
+/// decoding order: a reference pair, a frame predicted from it, a non-reference pair, then with
+/// frame_num 2 to 4 missing before it a non-reference pair (its second field follows the last missing
+/// frame, 7.4.3), a reference pair and a frame predicted from that pair.
+#[test]
+fn field_pairs_stay_whole_where_frame_num_gaps_are_allowed() {
+    use PictureStructure::{FieldPair, Frame};
+    for cabac in [false, true] {
+        let mut seed = 29;
+        let mut pcm = || pcm_field(&mut seed);
+        let fields: Vec<[Vec<Option<Vec<u8>>>; 2]> = (0..4).map(|_| [pcm(), pcm()]).collect();
+        let mut pics = Vec::new();
+        let pair = |i: usize, frame_num, ref_idc, poc_lsb| {
+            [false, true].map(|bottom| Pic {
+                idr: i == 0 && !bottom,
+                frame_num,
+                ref_idc,
+                field: Some(bottom),
+                poc_lsb: Some(poc_lsb + u32::from(bottom)),
+                mbs: fields[i][usize::from(bottom)].clone(),
+                ..Default::default()
+            })
+        };
+        let skipped =
+            |frame_num, poc_lsb| Pic { frame_num, ref_idc: 2, poc_lsb: Some(poc_lsb), mbs: vec![None; MB_W * FRAME_MB_H], ..Default::default() };
+        pics.extend(pair(0, 0, 2, 0));
+        pics.push(skipped(1, 2));
+        pics.extend(pair(1, 2, 0, 4));
+        pics.extend(pair(2, 5, 0, 6));
+        pics.extend(pair(3, 5, 2, 8));
+        pics.push(skipped(6, 10));
+        let woven = |i: usize| {
+            let [t, b] = &fields[i];
+            weave(&render_pcm(t, MB_W, FRAME_MB_H / 2), &render_pcm(b, MB_W, FRAME_MB_H / 2))
+        };
+        let expected = [0, 0, 1, 2, 3, 3].map(woven);
+        check_interlaced(cabac, &pics, &expected, &[FieldPair, Frame, FieldPair, FieldPair, FieldPair, Frame], Some("synth_field_pairs_gap"));
+    }
+}
+
+/// A frame cannot reference a lone field (8.2.4.2.1), but a damaged stream can leave nothing else:
+/// a P frame after one is predicted from the field with its lines repeated, as it is output.
+#[test]
+fn a_frame_after_a_lone_field_predicts_from_its_repeated_lines() {
+    use PictureStructure::{BottomField, Frame, TopField};
+    for cabac in [false, true] {
+        for bottom in [false, true] {
+            let mut seed = 17;
+            let field = pcm_field(&mut seed);
+            let pics = [
+                Pic { idr: true, ref_idc: 2, field: Some(bottom), poc_lsb: Some(0), mbs: field.clone(), ..Default::default() },
+                Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(2), mbs: vec![None; MB_W * FRAME_MB_H], ..Default::default() },
+            ];
+            let f = render_pcm(&field, MB_W, FRAME_MB_H / 2);
+            let frame = weave(&f, &f);
+            check_interlaced(cabac, &pics, &[frame.clone(), frame], &[if bottom { BottomField } else { TopField }, Frame], None);
+        }
+    }
+}
+
+/// The same for a P field, here the second field after a first field that no one may reference. It
+/// is predicted from that field, of the other parity, so chroma moves as Table 8-10 says for it.
+#[test]
+fn a_p_field_without_a_reference_predicts_from_the_field_of_the_other_parity() {
+    for cabac in [false, true] {
+        for bottom_first in [false, true] {
+            let mut seed = 19;
+            let first = pcm_field(&mut seed);
+            let field = |bottom, poc_lsb, mbs: &Vec<Option<Vec<u8>>>| Pic {
+                field: Some(bottom),
+                poc_lsb: Some(poc_lsb),
+                mbs: mbs.clone(),
+                ..Default::default()
+            };
+            let pics = [field(bottom_first, 0, &first), field(!bottom_first, 1, &vec![None; FIELD_NMB])];
+            let p0 = render_pcm(&first, MB_W, FRAME_MB_H / 2);
+            let p1 = chroma_moved(&p0, if bottom_first { -2 } else { 2 });
+            let frame = if bottom_first { weave(&p1, &p0) } else { weave(&p0, &p1) };
+            check_interlaced(cabac, &pics, &[frame], &[PictureStructure::FieldPair], None);
+        }
     }
 }
 
@@ -1650,6 +1902,61 @@ fn field_pictures_use_the_8x8_field_scan_and_contexts() {
     check_field_scan(true, true, "synth_field_scan8_cabac");
 }
 
+/// Damaged field pictures never panic. libx264 codes no field pictures, so the hostile sweep over
+/// its streams (tests/it/h264_decode/fuzz_hostile.rs) does not reach this code; this one covers
+/// intra fields with residual, P fields (skipped, and moved in CAVLC), a B field pair, a frame and
+/// field pairs with MMCOs, 4x4 blocks in CAVLC and 8x8 blocks in CABAC.
+#[test]
+fn hostile_field_pictures_never_panic() {
+    for cabac in [false, true] {
+        let mut stream = scan_sps(cabac, true);
+        stream.extend(scan_pps(cabac, cabac));
+        let pos: Vec<usize> = (0..4 * SCAN_NMB).map(|i| i % 16).collect();
+        stream.extend(scan_picture(cabac, cabac, Some(false), true, &pos[..if cabac { 4 } else { 1 } * SCAN_NMB]));
+        stream.extend(scan_picture(cabac, cabac, Some(true), false, &pos[..if cabac { 4 } else { 1 } * SCAN_NMB]));
+        let skip = Pic { interlaced: true, ref_idc: 2, mbs: vec![None; FIELD_NMB], ..Default::default() };
+        let field = |frame_num, bottom, lsb| Pic { frame_num, field: Some(bottom), poc_lsb: Some(lsb), ..skip.clone() };
+        let first = field(1, false, 6);
+        stream.extend(if cabac { slice_nal(&first, true) } else { mv_field_nal(&first, [5, -3]) });
+        // the second field makes its frame long-term, the first field of the next frame drops one
+        stream.extend(slice_nal(&Pic { mmcos: vec![(4, 2, 0), (6, 0, 1)], ..field(1, true, 7) }, cabac));
+        if cabac {
+            stream.extend(slice_nal(&Pic { ref_idc: 0, b: true, ..field(2, false, 2) }, true));
+            stream.extend(slice_nal(&Pic { ref_idc: 0, b: true, ..field(2, true, 3) }, true));
+        }
+        stream.extend(slice_nal(&Pic { frame_num: 2, poc_lsb: Some(8), mbs: vec![None; 2 * FIELD_NMB], ..skip.clone() }, cabac));
+        stream.extend(slice_nal(&Pic { mmcos: vec![(1, 2, 0), (3, 1, 0)], ..field(3, true, 10) }, cabac));
+        stream.extend(slice_nal(&Pic { mmcos: vec![(5, 0, 0)], ..field(3, false, 11) }, cabac));
+        let threads = if cabac { 3 } else { 1 };
+        let intact = std::cell::Cell::new(0);
+        decode_by_nal(&stream, threads, |e| assert!(e.is_none(), "{e:?}"), &intact);
+        assert_eq!(intact.get(), if cabac { 6 } else { 5 });
+        craft_media_testkit::hostile::hammer(if cabac { "h264 fields cabac" } else { "h264 fields cavlc" }, &stream, 2000, move |d| {
+            // errors are expected; a panic fails decode_by_nal
+            decode_by_nal(d, threads, |_| {}, &std::cell::Cell::new(0));
+        });
+    }
+}
+
+/// Decode `stream` NAL unit by NAL unit, passing every error to `check` and counting the pictures.
+/// No decoding job may panic (counted apart from the errors, which keep only the first one).
+fn decode_by_nal(stream: &[u8], threads: usize, check: impl Fn(Option<String>), pictures: &std::cell::Cell<usize>) {
+    let mut dec = Decoder::with_threads(threads);
+    dec.set_max_picture_luma_samples(1 << 18);
+    let mut starts: Vec<usize> = stream.windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 0, 1]).map(|(i, _)| i).collect();
+    starts.push(stream.len());
+    for w in starts.windows(2) {
+        let out = dec.decode(&stream[w[0]..w[1]], 0);
+        check(out.as_ref().err().map(|e| e.to_string()));
+        pictures.set(pictures.get() + out.map_or(0, |o| o.len()));
+        check(dec.take_error().map(|e| e.to_string()));
+    }
+    pictures.set(pictures.get() + dec.flush().len());
+    check(dec.take_error().map(|e| e.to_string()));
+    // flush waited for every job
+    assert_eq!(dec.caught_panics(), 0, "a decoding job panicked");
+}
+
 /// Draft mode switched on between the two fields of a non-reference pair: the output pair says
 /// draft, since its second field skipped deblocking.
 #[test]
@@ -1770,7 +2077,7 @@ fn mbaff_slice_nal(p: &Pic, pairs: &[Pair], cabac: bool) -> Vec<u8> {
         while !w.is_byte_aligned() {
             w.write_bit(true); // cabac_alignment_one_bit
         }
-        let mut e = Enc::new(26, if intra { 3 } else { 0 });
+        let mut e = Enc::new(26 + p.qp_delta, if intra { 3 } else { 0 });
         // a macroblock (pair i, bottom k) is coded
         let coded_mb = |i: usize, k: usize| pairs[i].mbs.is_some() && !(k == 0 && pairs[i].top_skip);
         for (i, q) in pairs.iter().enumerate() {
@@ -1938,23 +2245,13 @@ fn mbaff_slice_cut_between_the_macroblocks_of_a_pair() {
             stream.extend(&slice_a[..len]);
             stream.extend(&slice_b);
             for threads in [1, 3] {
-                // (a panic inside a picture job is caught and reported as an internal error, by
-                // `decode` itself or later by `take_error`)
-                let no_panic = |e: &dyn std::fmt::Display| {
-                    assert!(!e.to_string().contains("internal error"), "cabac={cabac} len={len} threads={threads}: {e}");
-                };
+                // errors are expected; a panic inside a picture job is caught and counted (its
+                // internal error can hide behind the cut slice's error), and flush waits for
+                // every job
                 let mut dec = Decoder::with_threads(threads);
-                let mut out = match dec.decode(&stream, 0) {
-                    Ok(out) => out,
-                    Err(e) => {
-                        no_panic(&e);
-                        Vec::new()
-                    }
-                };
-                out.extend(dec.flush());
-                if let Some(e) = dec.take_error() {
-                    no_panic(&e);
-                }
+                let _ = dec.decode(&stream, 0);
+                dec.flush();
+                assert_eq!(dec.caught_panics(), 0, "cabac={cabac} len={len} threads={threads}");
             }
         }
     }
@@ -1979,6 +2276,10 @@ enum Mb {
     IntraByPcm,
     /// I_PCM with the samples of `random_mb` from this seed.
     Pcm(u32),
+    /// An mb_type outside Table 7-13: decoding fails in this macroblock.
+    Invalid,
+    /// Nothing: the slice ends before this macroblock, which must be its last.
+    Missing,
 }
 
 /// A CAVLC P slice of an MBAFF frame from pair `p.first_mb`: per pair its field flag and its two
@@ -2000,9 +2301,13 @@ fn mbaff_inter_slice_nal(p: &Pic, pairs: &[(bool, [Mb; 2])]) -> Vec<u8> {
             _ => w.write_ue(0),
         };
         for (k, mb) in mbs.into_iter().enumerate() {
-            if let Mb::Skip = mb {
-                run += 1;
-                continue;
+            match mb {
+                Mb::Skip => {
+                    run += 1;
+                    continue;
+                }
+                Mb::Missing => continue,
+                _ => {}
             }
             w.write_ue(run);
             run = 0;
@@ -2010,7 +2315,8 @@ fn mbaff_inter_slice_nal(p: &Pic, pairs: &[(bool, [Mb; 2])]) -> Vec<u8> {
                 w.write_bit(field);
             }
             match mb {
-                Mb::Skip => {}
+                Mb::Skip | Mb::Missing => {}
+                Mb::Invalid => w.write_ue(31),
                 Mb::Mvd(x, y) | Mb::Ref(_, x, y) => {
                     w.write_ue(0); // P_L0_16x16
                     let ri = if let Mb::Ref(r, ..) = mb { r } else { 0 };
@@ -2157,6 +2463,97 @@ fn mbaff_deblocking_idc2_stops_at_slices() {
     }
 }
 
+/// Decode the two pictures of `stream`: the planes of the second one with the first macroblock pair
+/// blanked, and its error or nothing.
+fn second_picture_without_pair_0(stream: &[u8], threads: usize) -> (Planes3, String) {
+    let mut dec = Decoder::with_threads(threads);
+    // the error of the failed slice comes instead of the pictures, which stay queued, or is
+    // kept for later
+    let (mut out, error) = match dec.decode(stream, 0) {
+        Ok(out) => (out, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    out.extend(dec.flush());
+    let error = error.or_else(|| dec.take_error()).map(|e| e.to_string()).unwrap_or_default();
+    assert_eq!(out.len(), 2);
+    let blank = |plane: &mut [u8], (w, pw, ph): (usize, usize, usize)| plane.chunks_mut(w).take(ph).for_each(|l| l[..pw].fill(0));
+    let mut p = out.remove(1);
+    blank(&mut p.y, (MB_W * 16, 16, 32));
+    blank(&mut p.u, (MB_W * 8, 8, 16));
+    blank(&mut p.v, (MB_W * 8, 8, 16));
+    ((p.y, p.u, p.v), error)
+}
+
+/// A macroblock whose syntax turns out to be damaged is left out of the deblocking filter like one
+/// that its slice never reached: the bottom macroblock of pair 0 fails or is missing, pair 1 beside
+/// it and pair 4 under it come in another slice, and both pictures are the same outside pair 0
+/// (whose undecoded macroblock holds whatever the picture buffer held).
+#[test]
+fn mbaff_edges_to_a_failed_macroblock_are_not_filtered() {
+    let (i_frame, _) = smooth_mbaff_i_frame();
+    let picture = |pair: (bool, [Mb; 2]), rest: &[(bool, [Mb; 2])], threads: usize| {
+        let mut stream = interlaced_sps_with(77, true);
+        stream.extend(pps(false, false));
+        stream.extend(i_frame.clone());
+        let p = Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(4), qp_delta: 12, ..Default::default() };
+        stream.extend(mbaff_inter_slice_nal(&p, &[pair]));
+        stream.extend(mbaff_inter_slice_nal(&Pic { first_mb: 1, ..p }, rest));
+        second_picture_without_pair_0(&stream, threads)
+    };
+    for field in [false, true] {
+        for other in [false, true] {
+            let rest = [(other, [Mb::Mvd(4, 2), Mb::Mvd(0, 6)]); PAIRS - 1];
+            let with = |bottom: Mb, threads| picture((field, [Mb::Mvd(-4, 0), bottom]), &rest, threads);
+            let (missing, error) = with(Mb::Missing, 1);
+            assert!(error.contains("inside a macroblock pair"), "field {field}, others field {other}: {error:?}");
+            for threads in [1, 3] {
+                let (failed, error) = with(Mb::Invalid, threads);
+                let at = format!("failed pair field {field}, others field {other}, threads {threads}");
+                // the bottom macroblock itself failed, not something before it
+                assert!(error.contains("mb_type"), "{at}: {error:?}");
+                assert!(failed == missing, "{at}");
+            }
+        }
+    }
+}
+
+/// The same for a macroblock whose CABAC data runs past the end of its slice, in an MBAFF frame and
+/// in a field picture: macroblock 0 of an I slice with next to no data, the other ones or the other
+/// pairs skipped in another slice.
+#[test]
+fn edges_to_a_macroblock_past_the_end_of_the_cabac_data_are_not_filtered() {
+    let (i_frame, _) = smooth_mbaff_i_frame();
+    for (field, qp_delta, data) in [(None, -1, &[0xf5][..]), (Some(false), -16, &[][..])] {
+        let base = Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(4), interlaced: true, field, ..Default::default() };
+        let mut w = BitWriter::new();
+        slice_header(&mut w, &Pic { qp_delta, ..base.clone() }, true);
+        while !w.is_byte_aligned() {
+            w.write_bit(true); // cabac_alignment_one_bit
+        }
+        w.write_bytes(data);
+        let short = nal(2, 1, &w.finish());
+        let rest = Pic { first_mb: 1, qp_delta: 25, mbs: vec![None; FIELD_NMB - 1], ..base };
+        let rest = match field {
+            Some(_) => slice_nal(&rest, true),
+            None => mbaff_slice_nal(&rest, &vec![Pair { field: false, mbs: None, top_skip: false }; PAIRS - 1], true),
+        };
+        let picture = |slices: &[u8], threads| {
+            let mut stream = interlaced_sps_with(77, true);
+            stream.extend(pps(false, false));
+            stream.extend(&i_frame);
+            stream.extend(pps(true, false));
+            stream.extend(slices);
+            second_picture_without_pair_0(&stream, threads)
+        };
+        let (missing, _) = picture(&rest, 1);
+        for threads in [1, 3] {
+            let (got, error) = picture(&[&short[..], &rest].concat(), threads);
+            assert!(error.contains("past end"), "field {field:?}, threads {threads}: {error:?}");
+            assert!(got == missing, "field {field:?}, threads {threads}");
+        }
+    }
+}
+
 /// An MBAFF P frame with explicit weights (8.4.2.3) for two reference frames whose entries
 /// differ: field macroblocks index fields, refIdx 0 to 3, and take the weights of frame entry
 /// refIdx >> 1 (8-284); frame macroblocks index frames. The references are the smooth I frame and
@@ -2195,6 +2592,28 @@ fn mbaff_explicit_weights_of_field_macroblocks() {
     assert!(decode_all(&stream, 3) == one, "threads differ");
     cross_check_ffmpeg(&stream, &one, "synth_mbaff_weights");
     assert_eq!(planes_hash(&one), 12712244450079857279, "output differs from ffmpeg's recorded output");
+}
+
+/// The MBAFF form of [`a_frame_after_a_lone_field_predicts_from_its_repeated_lines`]: a field
+/// macroblock of either parity reads the lone field at its full height, not every other line of it.
+#[test]
+fn an_mbaff_frame_after_a_lone_field_predicts_from_its_repeated_lines() {
+    for bottom in [false, true] {
+        let mut seed = 19;
+        let field = pcm_field(&mut seed);
+        let copy = [Mb::Mvd(0, 0), Mb::Mvd(0, 0)];
+        let pairs: Vec<(bool, [Mb; 2])> = (0..PAIRS).map(|i| (i % 3 != 1, copy)).collect();
+        let mut stream = interlaced_sps_with(77, true);
+        stream.extend(pps(false, false));
+        let lone = Pic { idr: true, ref_idc: 2, field: Some(bottom), poc_lsb: Some(0), interlaced: true, mbs: field.clone(), ..Default::default() };
+        stream.extend(slice_nal(&lone, false));
+        stream.extend(mbaff_inter_slice_nal(&Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(4), deblock_off: true, ..Default::default() }, &pairs));
+        let f = render_pcm(&field, MB_W, FRAME_MB_H / 2);
+        let frame = weave(&f, &f);
+        for threads in [1, 3] {
+            assert!(decode_all(&stream, threads) == [frame.clone(), frame.clone()], "bottom {bottom}, threads {threads}");
+        }
+    }
 }
 
 /// Constrained intra prediction in an MBAFF frame: a field macroblock beside a frame pair of one
@@ -2389,6 +2808,13 @@ fn check_wide(fmt: Wide, stream: &[u8], expected: &[Wide3], mb_h: usize, name: O
             );
             assert!(p.y == fmt.plane(&e.0), "{fmt:?} picture {i}: luma differs (threads={threads})");
             assert!(p.u == fmt.plane(&e.1) && p.v == fmt.plane(&e.2), "{fmt:?} picture {i}: chroma differs (threads={threads})");
+            // As a frame, each plane keeps its own bit depth, and the storage is 16-bit for every
+            // plane when either depth is above 8 (8-bit luma next to deeper chroma too).
+            let frame = VideoFrame::try_from(p.clone()).unwrap_or_else(|err| panic!("{fmt:?} picture {i}: {err}"));
+            let depths: Vec<u32> = frame.planes().iter().map(|pl| u32::from(pl.bit_depth())).collect();
+            assert_eq!(depths, [fmt.bits_y, fmt.bits_c, fmt.bits_c], "{fmt:?} picture {i}: bit depths as a frame");
+            let wide = fmt.bits_y > 8 || fmt.bits_c > 8;
+            assert!(frame.planes().iter().all(|pl| matches!(pl.samples(), Samples::U16(_)) == wide), "{fmt:?} picture {i}: storage as a frame");
         }
         // `decode` returns 8-bit 4:2:0 only
         let mut dec = Decoder::with_threads(threads);
@@ -2530,5 +2956,74 @@ fn field_pictures_of_4_2_2() {
                 check_wide(fmt, &stream, &expected, FRAME_MB_H, Some(&name));
             }
         }
+    }
+}
+
+/// One IDR period in `fmt` (its SPS and PPS, an IDR picture of I_PCM macroblocks and a skipped
+/// non-reference P picture) and the planes of both pictures.
+fn wide_period(fmt: Wide, seed: &mut u32) -> (Vec<u8>, Wide3) {
+    let all: Vec<Option<Vec<u8>>> = (0..NMB).map(|_| Some(wide_pcm_mb(fmt, seed))).collect();
+    let pics = [
+        Pic { idr: true, ref_idc: 3, poc_lsb: Some(0), mbs: all.clone(), ..Default::default() },
+        Pic { frame_num: 1, ref_idc: 0, poc_lsb: Some(2), mbs: vec![None; NMB], ..Default::default() },
+    ];
+    let mut stream = wide_sps(fmt, false);
+    stream.extend(pps(false, false));
+    for p in &pics {
+        stream.extend(slice_nal(p, false));
+    }
+    (stream, render_wide(fmt, &all, MB_W, MB_H, None))
+}
+
+const PLAIN: Wide = Wide { c422: false, bits_y: 8, bits_c: 8 };
+const DEEP: Wide = Wide { c422: true, bits_y: 10, bits_c: 10 };
+
+/// `decode` and `flush` return 8-bit 4:2:0 pictures only. Pictures of another format that
+/// `decode_pictures` left queued are not returned there, and that is reported as unsupported
+/// instead of the pictures going missing without a word.
+#[test]
+fn pictures_decode_and_flush_cannot_return_are_reported() {
+    use crate::h264::decode::Error;
+    let mut seed = 5;
+    let (deep, _) = wide_period(DEEP, &mut seed);
+    let (plain, plain_pic) = wide_period(PLAIN, &mut seed);
+    let unsupported = |e: &Option<Error>| matches!(e, Some(Error::Unsupported(m)) if m.contains("flush_pictures"));
+
+    // `flush` after `decode_pictures`
+    let mut dec = Decoder::with_threads(1);
+    let early = dec.decode_pictures(&deep, 0).unwrap().len();
+    assert!(early < 2, "a picture is still queued");
+    assert!(dec.flush().is_empty());
+    let e = dec.take_error();
+    assert!(unsupported(&e), "{e:?}");
+
+    // `decode` after `decode_pictures`: the IDR of an 8-bit 4:2:0 period outputs the queued
+    // pictures, and the next call returns the report
+    let mut dec = Decoder::with_threads(1);
+    let early = dec.decode_pictures(&deep, 0).unwrap().len();
+    assert!(early < 2, "a picture is still queued");
+    let mut got = dec.decode(&plain, 1).unwrap();
+    let e = dec.decode(&[], 2).err();
+    assert!(unsupported(&e), "{e:?}");
+    // the 8-bit 4:2:0 pictures still come out, with nothing else reported
+    got.extend(dec.flush());
+    assert!(dec.take_error().is_none());
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|p| p.y.iter().map(|&s| u16::from(s)).eq(plain_pic.0.iter().copied())), "8-bit pictures after the report");
+}
+
+/// A stream that changes between 8-bit and wider samples keeps no recycled picture buffers of the
+/// sample type it left: they cannot serve its pictures.
+#[test]
+fn recycled_buffers_follow_a_change_of_sample_type() {
+    let mut seed = 9;
+    let (deep, _) = wide_period(DEEP, &mut seed);
+    let (plain, _) = wide_period(PLAIN, &mut seed);
+    let mut dec = Decoder::with_threads(1);
+    for (i, (stream, wide)) in [(&plain, false), (&deep, true), (&plain, false)].into_iter().enumerate() {
+        dec.decode_pictures(stream, i as i64).unwrap();
+        let (narrow_held, wide_held) = dec.recycled_buffers();
+        let (kept, left) = if wide { (wide_held, narrow_held) } else { (narrow_held, wide_held) };
+        assert!(kept > 0 && left == 0, "period {i} (wide {wide}): {narrow_held} 8-bit and {wide_held} wide buffers held");
     }
 }

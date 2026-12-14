@@ -14,6 +14,8 @@ use winsafe::{self as w, co};
 const HT_MAX_BUTTON: usize = 9;
 /// `HTCAPTION`, the `wParam` of the non-client messages over the drag area.
 const HT_CAPTION: usize = 2;
+/// `MA_NOACTIVATE`, the `WM_MOUSEACTIVATE` result that delivers the press and leaves the window inactive.
+const MA_NO_ACTIVATE: isize = 3;
 
 /// A window of this process by its handle value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -242,7 +244,7 @@ fn keep_clear_of_the_taskbar(window: &w::HWND) -> bool {
     let (m, k) = (info.rcMonitor, info.rcWork);
     let (rect, monitor, work) = ((r.left, r.top, r.right, r.bottom), (m.left, m.top, m.right, m.bottom), (k.left, k.top, k.right, k.bottom));
     // The taskbars are looked up only while the window covers its whole monitor, which it no longer does once trimmed.
-    let Some((left, top, right, bottom)) = clamped_rect(rect, monitor, work, frame_limit(window.GetDpiForWindow()))
+    let Some((left, top, right, bottom)) = clamped_rect(rect, monitor, work, frame_limit(craft_win32::window_dpi(window)))
         .or_else(|| covers(rect, monitor).then(|| short_of_autohide_taskbars(rect, monitor, work, &taskbar_edges(monitor))).flatten())
     else {
         return false;
@@ -321,6 +323,7 @@ fn answer(window: &w::HWND, message: co::WM, wparam: usize, lparam: isize) -> Op
             }
             None
         }
+        co::WM::MOUSEACTIVATE if !hits.activates() => Some(MA_NO_ACTIVATE),
         co::WM::NCHITTEST => {
             let zone = hits.zone_at(client_of(window, lparam)?);
             hit_code(zone).and_then(|code| isize::try_from(code).ok())

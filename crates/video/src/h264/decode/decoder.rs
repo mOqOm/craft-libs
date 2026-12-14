@@ -6,7 +6,7 @@
 //! jobs of later pictures block per row on the reference data they need, so several pictures decode
 //! concurrently (frame-level parallelism).
 
-use crate::h264::decode::dpb::{Dpb, Output, OutputMeta, RefMark};
+use crate::h264::decode::dpb::{DecodedField, Dpb, DpbEntry, Output, OutputMeta, RefMark};
 use crate::h264::decode::error::{Error, Result, ensure, invalid, unsupported};
 use crate::h264::decode::params::{Pps, Sps};
 use crate::h264::decode::picture::{Frame, FrameRef, MbKind, MbState, Planes, RefPic, RefSrc, Stored, chroma_crop};
@@ -16,8 +16,9 @@ use crate::h264::decode::slicedec::{PicState, SliceDecoder};
 use crate::h264::decode::transform::LevelScale;
 use crate::h264::decode::{ChromaFormat, ColorInfo, DecodedPicture, Picture};
 use craft_media::bitstream::{BitReader, annexb_nals, length_prefixed_nals, unescape_rbsp};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Most pictures one `decode` call may start: a chunk is an access unit, or a few in a transport
@@ -80,11 +81,14 @@ pub struct DecodeStats {
 struct Shared {
     error: Mutex<Option<Error>>,
     stats: Mutex<DecodeStats>,
-    /// Recycled picture buffers (8-bit and wider samples).
+    /// Recycled picture buffers of 8-bit pictures.
     pool: Mutex<Vec<PicState<u8>>>,
+    /// Recycled picture buffers of pictures with samples above 8 bits (`u16`).
     pool_wide: Mutex<Vec<PicState<u16>>>,
     /// Set by [`Decoder::reset`]: jobs still running stop at the next macroblock row.
     cancel: Arc<AtomicBool>,
+    /// Jobs that panicked. Each also reports an internal error, which an earlier error can hide.
+    panics: AtomicU64,
 }
 
 /// H.264 decoder.
@@ -291,7 +295,11 @@ impl Decoder {
     /// this access unit through reordering.
     ///
     /// Only 8-bit 4:2:0 streams decode here; others fail as [`Error::Unsupported`]
-    /// ([`Decoder::decode_pictures`] decodes 4:2:2 and higher bit depths too).
+    /// ([`Decoder::decode_pictures`] decodes 4:2:2 and higher bit depths too). Do not mix the two
+    /// entry points on one stream: a picture of another format that an earlier
+    /// `decode_pictures` call left queued (in the reorder buffer or the output queue) cannot be
+    /// returned here. It is left out and reported as [`Error::Unsupported`] through
+    /// [`Decoder::take_error`], which the next call also returns.
     pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Vec<Picture>> {
         self.any_format = false;
         self.decode_with(data, pts, make_picture)
@@ -311,7 +319,8 @@ impl Decoder {
         self.flush_with(|o| Some(make_decoded_picture(o)))
     }
 
-    /// Decode `data` and convert the pictures ready for output with `out` (`None` leaves one out).
+    /// Decode `data` and convert the pictures ready for output with `out` (`None` leaves one out,
+    /// see [`Decoder::report_left_out`]).
     fn decode_with<P>(&mut self, data: &[u8], pts: i64, out: impl Fn(&Output<Stored>) -> Option<P>) -> Result<Vec<P>> {
         let nals = match self.nal_length_size {
             Some(n) => length_prefixed_nals(data, n)?,
@@ -334,33 +343,71 @@ impl Decoder {
         // Return finished pictures without blocking on frames still being decoded (bounded latency).
         let max_queue = self.max_in_flight * 2;
         let mut pics = Vec::new();
+        let mut left_out = 0;
         while let Some(o) = self.out_queue.front() {
             if !o.frame.is_complete() && self.out_queue.len() <= max_queue {
                 break;
             }
             let Some(o) = self.pop_out() else { break };
-            pics.extend(out(&o));
+            // (also the rows the crop leaves out: the error is recorded before the last row)
+            o.frame.wait_complete();
+            match out(&o) {
+                Some(p) => pics.push(p),
+                None => left_out += 1,
+            }
         }
+        self.report_left_out(left_out);
         Ok(pics)
     }
 
     /// Output all remaining pictures (end of stream). Pictures that are not 8-bit 4:2:0 (decoded
-    /// by [`Decoder::decode_pictures`]) are left out.
+    /// by [`Decoder::decode_pictures`]) cannot be returned here: they are left out and reported as
+    /// [`Error::Unsupported`] through [`Decoder::take_error`]; use [`Decoder::flush_pictures`]
+    /// for streams that may hold them.
     pub fn flush(&mut self) -> Vec<Picture> {
         self.flush_with(make_picture)
     }
 
-    /// Output all remaining pictures, converted with `out` while later ones still decode.
+    /// Output all remaining pictures, converted with `out` while later ones still decode (`None`
+    /// leaves one out, see [`Decoder::report_left_out`]).
     fn flush_with<P>(&mut self, out: impl Fn(&Output<Stored>) -> Option<P>) -> Vec<P> {
         let _ = self.submit_pending();
         let mut outs = Vec::new();
         self.dpb.flush(&mut outs);
         self.emit(outs);
-        let pics: Vec<P> = std::iter::from_fn(|| self.pop_out()).filter_map(|o| out(&o)).collect();
+        let mut left_out = 0;
+        let pics: Vec<P> = std::iter::from_fn(|| self.pop_out())
+            .filter_map(|o| {
+                let p = out(&o);
+                left_out += usize::from(p.is_none());
+                p
+            })
+            .collect();
+        self.report_left_out(left_out);
         while let Some(f) = self.in_flight.pop_front() {
             f.wait_complete();
         }
         pics
+    }
+
+    /// Decoding jobs that panicked so far (counted when the job ends: call after [`Decoder::flush`]).
+    #[cfg(test)]
+    pub(crate) fn caught_panics(&self) -> u64 {
+        self.shared.panics.load(Ordering::Relaxed)
+    }
+
+    /// Report `n` pictures that [`Decoder::decode`] or [`Decoder::flush`] left out because they
+    /// return 8-bit 4:2:0 pictures only, as an error for [`Decoder::take_error`] (unless an
+    /// earlier one is still there).
+    fn report_left_out(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if let Ok(mut slot) = self.shared.error.lock() {
+            slot.get_or_insert(Error::Unsupported(format!(
+                "{n} queued picture(s) not 8-bit 4:2:0 left out: Decoder::decode and Decoder::flush return 8-bit 4:2:0 pictures only (use Decoder::decode_pictures and Decoder::flush_pictures for this stream)"
+            )));
+        }
     }
 
     /// Statistics accumulated so far (macroblock counts include finished pictures only).
@@ -374,8 +421,11 @@ impl Decoder {
         }
     }
 
-    /// First error reported by a decoding job since the last call (also returned by
-    /// [`Decoder::decode`]); useful after [`Decoder::flush`].
+    /// First error reported since the last call (also returned by [`Decoder::decode`]): by a
+    /// decoding job (or an internal error if there was one after it), or for pictures
+    /// [`Decoder::decode`] or [`Decoder::flush`] left out because they are not 8-bit 4:2:0. The
+    /// error of a picture is there before the picture comes out, so none is missed after
+    /// [`Decoder::flush`].
     pub fn take_error(&mut self) -> Option<Error> {
         self.shared.error.lock().ok().and_then(|mut e| e.take())
     }
@@ -555,7 +605,9 @@ impl Decoder {
             return Err(Error::Invalid("too many pictures in one chunk".into()));
         }
         // Activate SPS; a change of resolution or sample format flushes the DPB. So does another
-        // MaxFrameNum without an IDR picture: the pictures held are numbered in the old one.
+        // MaxFrameNum without an IDR picture: the pictures held are numbered in the old one. The
+        // pictures before the change are output even when an IDR picture asks for none (C.4.4 infers
+        // no_output_of_prior_pics_flag 1 for the HRD there; its NOTE 3 asks decoders to do better).
         let fmt = pic_format(sps);
         let changed = match &self.active_sps {
             None => true,
@@ -592,9 +644,9 @@ impl Decoder {
                 // conforming streams; copy the latest decoded frame for concealment.
                 let meta = Arc::new(output_meta(sps, pts, false));
                 let next_id = &mut self.next_id;
-                let poc_state = &mut self.poc_state;
+                let poc_state = Cell::new(self.poc_state);
                 let last = self.dpb.entries.iter().filter(|e| !e.non_existing).max_by_key(|e| e.frame.id()).map(|e| e.frame.clone());
-                let mut make = |_fnum: u32| {
+                let mut make = |fnum: u32| {
                     let id = *next_id;
                     *next_id += 1;
                     let frame = if fmt.wide() {
@@ -602,11 +654,16 @@ impl Decoder {
                     } else {
                         gap_frame::<u8>(id, last.as_ref(), (mb_w, mb_h), fmt)
                     };
-                    (Stored::Frame(Arc::new(frame)), 0, meta.clone())
+                    (Stored::Frame(Arc::new(frame)), poc_state.get().gap_frame_poc(fnum, sps), meta.clone())
                 };
-                let mut upd = |fnum: u32| poc_state.update_gap_frame(fnum, sps);
+                let mut upd = |fnum: u32| {
+                    let mut state = poc_state.get();
+                    state.update_gap_frame(fnum, sps);
+                    poc_state.set(state);
+                };
                 self.shared.stats.lock().map(|mut s| s.frame_num_gaps += 1).ok();
                 self.dpb.fill_frame_num_gap(prev, sh.frame_num, max, sps.max_num_ref_frames as usize, &mut make, &mut upd);
+                self.poc_state = poc_state.get();
                 self.prev_ref_frame_num = Some((sh.frame_num + max - 1) % max);
             }
         }
@@ -626,9 +683,11 @@ impl Decoder {
 
     /// Give an inter slice decoded before any reference picture (decoding started at a picture that
     /// is not all intra, as in streams with a gradual refresh) a gray frame to predict from, as
-    /// D.2.8 infers for references that are not available after a random access.
+    /// D.2.8 infers for references that are not available after a random access. A second field
+    /// predicts from the first one of its frame instead, reference field or not.
     fn ensure_reference(&mut self, sh: &SliceHeader, sps: &Sps, pts: i64) {
-        if self.prev_ref_frame_num.is_some() || self.dpb.entries.iter().any(|e| e.is_ref()) {
+        let usable = |e: &DpbEntry<Stored>| e.is_ref() || (sh.field_pic && e.open && e.frame_num == sh.frame_num);
+        if self.prev_ref_frame_num.is_some() || self.dpb.entries.iter().any(usable) {
             return;
         }
         let (fmt, max) = (pic_format(sps), sps.max_frame_num());
@@ -666,7 +725,8 @@ impl Decoder {
             fields[parity] = Some(frame.clone());
             let size = (frame.mb_w, frame.mb_h());
             let fits = |stored: &Stored| stored.pictures().all(|f| (f.mb_w, f.mb_h()) == size);
-            self.dpb.store_field(&first, Stored::Fields(fields), parity, fpoc, limits, meta, &mut outs, fits, |stored, _| {
+            let field = DecodedField { frame: Stored::Fields(fields), poc: fpoc, meta };
+            self.dpb.store_field(&first, field, limits, &mut outs, fits, |stored, _| {
                 if let Stored::Fields(f) = stored {
                     f[parity] = Some(frame);
                 }
@@ -718,6 +778,14 @@ impl Decoder {
         self.queued_bytes = self.queued_bytes.saturating_sub(o.frame.bytes());
         Some(o)
     }
+
+    /// Recycled picture buffers held: of 8-bit pictures, and of pictures with wider samples.
+    #[cfg(test)]
+    pub(super) fn recycled_buffers(&self) -> (usize, usize) {
+        let narrow = self.shared.pool.lock().map(|p| p.len()).unwrap_or(0);
+        let wide = self.shared.pool_wide.lock().map(|p| p.len()).unwrap_or(0);
+        (narrow, wide)
+    }
 }
 
 /// The sample layout of the pictures of `sps`.
@@ -748,9 +816,16 @@ fn gap_frame<T: Pixel>(id: u32, last: Option<&Stored>, (mb_w, mb_h): (usize, usi
 
 /// Decode all slices of one picture and publish its rows.
 fn run_job(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, draft: bool) {
+    // Buffers of the other sample type cannot be reused: free them when the stream switches type.
     if frame.fmt.wide() {
+        if let Ok(mut p) = shared.pool.lock() {
+            p.clear();
+        }
         run_job_t::<u16>(frame, slices, shared, draft, &shared.pool_wide);
     } else {
+        if let Ok(mut p) = shared.pool_wide.lock() {
+            p.clear();
+        }
         run_job_t::<u8>(frame, slices, shared, draft, &shared.pool);
     }
 }
@@ -781,21 +856,30 @@ fn run_job_t<T: Pixel>(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, 
             // Nothing will show this picture: publish the remaining rows as they are.
             pic.skip_deblock = true;
         }
+        // before the last row: whoever waits for the picture finds its error
+        if let (Some(e), Ok(mut slot)) = (first_err, shared.error.lock()) {
+            slot.get_or_insert(e);
+        }
         pic.flush_rows(true);
-        (pic, first_err)
+        pic
     }));
-    let (pic, err) = match result {
-        Ok((pic, err)) => (Some(pic), err),
+    let pic = match result {
+        Ok(pic) => Some(pic),
         Err(_) => {
+            shared.panics.fetch_add(1, Ordering::Relaxed);
+            // (an error of damaged data must not hide this one)
+            if let Ok(mut slot) = shared.error.lock() {
+                *slot = Some(Error::Invalid("internal error while decoding a picture".into()));
+            }
             // Make sure readers never block on this frame.
             let fallback = Planes::<T>::gray(frame.width, frame.height, frame.fmt);
             let blank = vec![MbState::default(); frame.mb_w * frame.mb_h()];
             for r in 0..frame.mb_h() {
                 if !frame.is_published(r) {
-                    frame.publish(r, Frame::make_row(&fallback, r, &blank, &|_, _, _| u32::MAX));
+                    frame.publish(r, Frame::make_row(&fallback, r, &blank, &|_, _, _| u64::MAX));
                 }
             }
-            (None, Some(Error::Invalid("internal error while decoding a picture".into())))
+            None
         }
     };
     if let Ok(mut s) = shared.stats.lock() {
@@ -818,9 +902,6 @@ fn run_job_t<T: Pixel>(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, 
             }
         }
     }
-    if let (Some(e), Ok(mut slot)) = (err, shared.error.lock()) {
-        slot.get_or_insert(e);
-    }
     if let (Some(pic), Ok(mut p)) = (pic, pool.lock())
         && p.len() < 4
     {
@@ -831,23 +912,27 @@ fn run_job_t<T: Pixel>(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, 
 fn decode_slice<T: Pixel>(s: &SliceJob, pic: &mut PicState<T>) -> Result<()> {
     pic.field_poc = s.field_poc;
     let mut sd = SliceDecoder::new(&s.sh, &s.pps, &s.sps, pic, &s.refs, &s.ls)?;
-    if s.pps.entropy_coding_mode {
+    let result = if s.pps.entropy_coding_mode {
         sd.decode_cabac(&s.rbsp)
     } else {
         let mut r = BitReader::new(&s.rbsp);
         r.seek_bits(s.sh.header_bits);
         sd.decode_cavlc(&mut r)
+    };
+    if result.is_err() {
+        sd.drop_unfinished();
     }
+    result
 }
 
 /// A stored picture as a reference of a frame: the frame itself, or a field pair woven. A
 /// non-paired field (only reachable through the fallback for missing list entries of
-/// non-conforming streams) is used as it is.
+/// non-conforming streams) stands for both fields, so it has the height of a frame.
 fn frame_ref(stored: &Stored, long_term: bool, poc: i32, field_poc: [i32; 2]) -> RefPic {
     let src = match stored {
         Stored::Frame(f) => RefSrc::Whole(f.clone()),
         Stored::Fields([Some(t), Some(b)]) => RefSrc::Pair(t.clone(), b.clone()),
-        Stored::Fields([Some(f), None] | [None, Some(f)]) => RefSrc::Whole(f.clone()),
+        Stored::Fields([Some(f), None] | [None, Some(f)]) => RefSrc::Pair(f.clone(), f.clone()),
         Stored::Fields([None, None]) => RefSrc::Whole(Arc::new(Frame::from_planes(0, poc, &Planes::<u8>::gray(16, 16, PicFormat::default())))),
     };
     RefPic::new(src, long_term, poc, field_poc, stored.view_key(None))
@@ -855,13 +940,14 @@ fn frame_ref(stored: &Stored, long_term: bool, poc: i32, field_poc: [i32; 2]) ->
 
 /// Field `parity` of a stored picture as a reference of a field of parity `cur`: a field of a
 /// frame, or a decoded field. A missing field (only reachable through the fallback for missing
-/// list entries of non-conforming streams) is replaced by the other one.
+/// list entries of non-conforming streams) is replaced by the other one, whose parity then sets
+/// the view key and the chroma offset.
 fn field_ref(stored: &Stored, parity: usize, cur: usize, long_term: bool, poc: i32) -> RefPic {
-    let src = match stored {
-        Stored::Frame(f) => RefSrc::FieldOf(f.clone(), parity),
-        Stored::Fields(fields) => match fields[parity].as_ref().or(fields[parity ^ 1].as_ref()) {
-            Some(f) => RefSrc::Whole(f.clone()),
-            None => RefSrc::Whole(Arc::new(Frame::from_planes(0, poc, &Planes::<u8>::gray(16, 16, PicFormat::default())))),
+    let (src, parity) = match stored {
+        Stored::Frame(f) => (RefSrc::FieldOf(f.clone(), parity), parity),
+        Stored::Fields(fields) => match [parity, parity ^ 1].into_iter().find_map(|p| fields[p].as_ref().map(|f| (f, p))) {
+            Some((f, p)) => (RefSrc::Whole(f.clone()), p),
+            None => (RefSrc::Whole(Arc::new(Frame::from_planes(0, poc, &Planes::<u8>::gray(16, 16, PicFormat::default())))), parity),
         },
     };
     let mut r = RefPic::new(src, long_term, poc, [poc; 2], stored.view_key(Some(parity)));

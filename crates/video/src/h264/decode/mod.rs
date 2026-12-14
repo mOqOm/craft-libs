@@ -61,6 +61,7 @@ pub struct ColorInfo {
 
 /// How the samples of a [`Picture`] were coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PictureStructure {
     /// A coded frame (progressive, or interlaced coded as a frame).
     Frame,
@@ -97,6 +98,7 @@ impl ChromaFormat {
 /// Samples of one plane of a [`DecodedPicture`]: 8-bit pictures (luma and chroma) give `U8`, higher
 /// bit depths `U16` for every plane (values `0..(1 << bit_depth)` of the plane).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Plane {
     U8(Vec<u8>),
     U16(Vec<u16>),

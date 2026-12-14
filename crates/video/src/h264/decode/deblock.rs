@@ -8,17 +8,17 @@ use crate::h264::decode::tables::{ALPHA, BETA, TC0};
 /// Reference picture identity + mvs of one 4x4 block, for bS = 1 decisions.
 #[derive(Clone, Copy)]
 struct Motion {
-    ids: [u32; 2],
+    ids: [u64; 2],
     mv: [[i16; 2]; 2],
     count: u8,
 }
 
-/// Referenced picture ids per 8x8 block and list (u32::MAX = list unused).
-fn ref_ids8(st: &MbState, sl: &SliceInfo) -> [[u32; 2]; 4] {
+/// Referenced picture ids per 8x8 block and list (u64::MAX = list unused).
+fn ref_ids8(st: &MbState, sl: &SliceInfo) -> [[u64; 2]; 4] {
     std::array::from_fn(|b8| {
         std::array::from_fn(|l| {
             let r = st.ref_idx[l][b8];
-            if r >= 0 { sl.ref_id(st, l, r).unwrap_or(u32::MAX - 1) } else { u32::MAX }
+            if r >= 0 { sl.ref_id(st, l, r).unwrap_or(u64::MAX - 1) } else { u64::MAX }
         })
     })
 }
@@ -32,7 +32,7 @@ fn b8_of(raster: usize) -> usize {
 struct MbMotion<'a> {
     st: &'a MbState,
     sl: &'a SliceInfo,
-    ids8: Option<[[u32; 2]; 4]>,
+    ids8: Option<[[u64; 2]; 4]>,
 }
 
 impl<'a> MbMotion<'a> {
@@ -43,7 +43,7 @@ impl<'a> MbMotion<'a> {
     #[inline(always)]
     fn block(&mut self, raster: usize) -> Motion {
         let ids = self.ids8.get_or_insert_with(|| ref_ids8(self.st, self.sl))[b8_of(raster)];
-        let count = (ids[0] != u32::MAX) as u8 + (ids[1] != u32::MAX) as u8;
+        let count = (ids[0] != u64::MAX) as u8 + (ids[1] != u64::MAX) as u8;
         Motion { ids, mv: [self.st.mv[0][raster], self.st.mv[1][raster]], count }
     }
 }
@@ -73,8 +73,8 @@ fn motion_bs(p: &Motion, q: &Motion, ylim: i32) -> u8 {
         return 1;
     }
     if p.count == 1 {
-        let (pi, pm) = if p.ids[0] != u32::MAX { (p.ids[0], p.mv[0]) } else { (p.ids[1], p.mv[1]) };
-        let (qi, qm) = if q.ids[0] != u32::MAX { (q.ids[0], q.mv[0]) } else { (q.ids[1], q.mv[1]) };
+        let (pi, pm) = if p.ids[0] != u64::MAX { (p.ids[0], p.mv[0]) } else { (p.ids[1], p.mv[1]) };
+        let (qi, qm) = if q.ids[0] != u64::MAX { (q.ids[0], q.mv[0]) } else { (q.ids[1], q.mv[1]) };
         if pi != qi {
             return 1;
         }
@@ -110,7 +110,6 @@ fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
 /// clipping to 0..=`max`: the per-line reference for [`filter_lanes`], and the filter of single
 /// lines of MBAFF edges between a frame and a field macroblock pair, whose bS and QPs change
 /// line by line.
-#[allow(clippy::too_many_arguments)]
 fn filter8<T: Pixel>(v: &mut [T; 8], bs: u8, alpha: i32, beta: i32, tc0: i32, chroma: bool, max: i32) {
     let p0: i32 = v[3].into();
     let q0: i32 = v[4].into();
@@ -948,7 +947,8 @@ mod tests {
     }
 
     /// The vectorised edge filter equals the per-line reference [`filter8`] on random edges
-    /// (small differences across the edge so that every filter branch is taken).
+    /// (small differences across the edge so that every filter branch is taken), for 8- and
+    /// 10-bit samples (α, β and tC0 scaled by the bit depth, the clip bound `max`).
     #[test]
     fn lane_filter_matches_per_line_reference() {
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
@@ -958,50 +958,53 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        for iter in 0..20_000 {
-            let chroma = iter % 3 == 0;
-            let strong = iter % 4 == 1;
-            let bs: [u8; 4] = if strong { [4; 4] } else { std::array::from_fn(|_| (next() % 4) as u8) };
-            let index_a = (next() % 52) as usize;
-            let index_b = (next() % 52) as usize;
-            let tc = |b: u8| if (1..4).contains(&b) { TC0[index_a][b as usize - 1] as i32 } else { 0 };
-            let ep = EdgeParams { bs, tc0: bs.map(tc), alpha: ALPHA[index_a] as i32, beta: BETA[index_b] as i32 };
-            let base = (next() % 256) as i32;
-            let spread = 1 + (next() % 24) as i32;
-            let mut lines = [[0u8; 8]; 16];
-            for l in lines.iter_mut() {
-                for v in l.iter_mut() {
-                    *v = (base + (next() % (2 * spread as u64 + 1)) as i32 - spread).clamp(0, 255) as u8;
-                }
-            }
-            let n = if chroma { 8 } else { 16 };
-            let mut want = lines;
-            for (i, l) in want.iter_mut().enumerate().take(n) {
-                let k = i / (n / 4);
-                if bs[k] != 0 {
-                    filter8(l, bs[k], ep.alpha, ep.beta, ep.tc0[k], chroma, 255);
-                }
-            }
-            let got: Vec<[u8; 8]> = if chroma {
-                let mut s = [[0i16; 8]; 8];
-                for i in 0..8 {
-                    for k in 0..8 {
-                        s[k][i] = lines[i][k] as i16;
+        for shift in [0u32, 2] {
+            let max = (256i32 << shift) - 1;
+            for iter in 0..20_000 {
+                let chroma = iter % 3 == 0;
+                let strong = iter % 4 == 1;
+                let bs: [u8; 4] = if strong { [4; 4] } else { std::array::from_fn(|_| (next() % 4) as u8) };
+                let index_a = (next() % 52) as usize;
+                let index_b = (next() % 52) as usize;
+                let tc = |b: u8| if (1..4).contains(&b) { (TC0[index_a][b as usize - 1] as i32) << shift } else { 0 };
+                let ep = EdgeParams { bs, tc0: bs.map(tc), alpha: (ALPHA[index_a] as i32) << shift, beta: (BETA[index_b] as i32) << shift };
+                let base = (next() % (max as u64 + 1)) as i32;
+                let spread = (1 + (next() % 24) as i32) << shift;
+                let mut lines = [[0u16; 8]; 16];
+                for l in lines.iter_mut() {
+                    for v in l.iter_mut() {
+                        *v = (base + (next() % (2 * spread as u64 + 1)) as i32 - spread).clamp(0, max) as u16;
                     }
                 }
-                filter_lanes(&mut s, &ep, true, 255);
-                (0..8).map(|i| std::array::from_fn(|k| s[k][i] as u8)).collect()
-            } else {
-                let mut s = [[0i16; 16]; 8];
-                for i in 0..16 {
-                    for k in 0..8 {
-                        s[k][i] = lines[i][k] as i16;
+                let n = if chroma { 8 } else { 16 };
+                let mut want = lines;
+                for (i, l) in want.iter_mut().enumerate().take(n) {
+                    let k = i / (n / 4);
+                    if bs[k] != 0 {
+                        filter8(l, bs[k], ep.alpha, ep.beta, ep.tc0[k], chroma, max);
                     }
                 }
-                filter_lanes(&mut s, &ep, false, 255);
-                (0..16).map(|i| std::array::from_fn(|k| s[k][i] as u8)).collect()
-            };
-            assert_eq!(&got[..], &want[..n], "iteration {iter}: bs {bs:?} indexA {index_a} indexB {index_b}");
+                let got: Vec<[u16; 8]> = if chroma {
+                    let mut s = [[0i16; 8]; 8];
+                    for i in 0..8 {
+                        for k in 0..8 {
+                            s[k][i] = lines[i][k] as i16;
+                        }
+                    }
+                    filter_lanes(&mut s, &ep, true, max as i16);
+                    (0..8).map(|i| std::array::from_fn(|k| s[k][i] as u16)).collect()
+                } else {
+                    let mut s = [[0i16; 16]; 8];
+                    for i in 0..16 {
+                        for k in 0..8 {
+                            s[k][i] = lines[i][k] as i16;
+                        }
+                    }
+                    filter_lanes(&mut s, &ep, false, max as i16);
+                    (0..16).map(|i| std::array::from_fn(|k| s[k][i] as u16)).collect()
+                };
+                assert_eq!(&got[..], &want[..n], "{} bit, iteration {iter}: bs {bs:?} indexA {index_a} indexB {index_b}", 8 + shift);
+            }
         }
     }
 }

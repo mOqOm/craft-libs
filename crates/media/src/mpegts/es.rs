@@ -96,8 +96,8 @@ pub(crate) struct Splitter {
     mode: Mode,
     /// Elementary-stream bytes fed so far.
     es_pos: u64,
-    /// Recent chunks: (reader position, ES offset of the first byte, bytes a read from that
-    /// position gives before it).
+    /// Recent chunks: (reader position, ES offset of the first byte, bytes the reader skips
+    /// before that byte).
     chunks: VecDeque<(u64, u64, u32)>,
     pes: VecDeque<PesMark>,
     /// Unconsumed bytes (start codes / frame headers spanning chunks), starting at `buf_start`.
@@ -650,7 +650,7 @@ impl Splitter {
     /// Reader position and offset of elementary-stream byte `at`.
     fn locate(&self, at: u64) -> Option<(u64, u32)> {
         let c = self.chunks.iter().rev().find(|c| c.1 <= at)?;
-        Some((c.0, (at - c.1) as u32 + c.2))
+        Some((c.0, ((at - c.1) as u32).saturating_add(c.2)))
     }
 
     /// End the open unit at `end`.
@@ -685,9 +685,9 @@ impl Splitter {
         self.feed_after(pos, 0, data);
     }
 
-    /// [`Splitter::feed`] where the reader, restarted at `pos`, finds `before` other bytes (fewer
-    /// than a packet holds) ahead of `data`.
-    pub fn feed_after(&mut self, pos: u64, before: usize, data: &[u8]) {
+    /// Payload bytes of one chunk that the reader finds `skip` bytes into what it reads from
+    /// `pos` (the end of a PES header that started in an earlier packet).
+    pub fn feed_after(&mut self, pos: u64, skip: u32, data: &[u8]) {
         if data.is_empty() {
             return;
         }
@@ -695,14 +695,14 @@ impl Splitter {
         // chunk up again, so remembering chunks there would only grow without bound (NAL and Opus
         // streams keep theirs: an access unit can start inside a PES; `keep_from` prunes them)
         if matches!(self.mode, Mode::MpegVideo | Mode::Audio(_) | Mode::Nal { .. } | Mode::Opus) {
-            self.chunks.push_back((pos, self.es_pos, before as u32));
+            self.chunks.push_back((pos, self.es_pos, skip));
         }
         if let Some(o) = self.open.as_mut()
             && o.pos == u64::MAX
             && o.start == self.es_pos
         {
             o.pos = pos;
-            o.offset = before as u32;
+            o.offset = skip;
         }
         let start = self.es_pos;
         self.es_pos += data.len() as u64;

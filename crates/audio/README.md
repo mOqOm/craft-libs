@@ -747,12 +747,14 @@ detector: 8 kHz high-pass, peak ratios at three time scales), adaptive D15/D25/D
 grouping and reuse, stereo rematrixing, standardized masking/bit allocation (fast gain code 0;
 in short blocks the whole band with delta bit allocation lowering the top bands' masking
 curve), dither for zero-bit mantissas outside short blocks, grouped and asymmetric mantissa
-quantization, and CRC generation. The coded band ends near 12 kHz below 48 kbit/s per
-channel, 16 kHz below 64, 20 kHz below 96, 22 kHz below 160 and at the top of the format
-(23.7 kHz) above.
+quantization, and CRC generation. At 48 kHz the coded band ends near 12 kHz below 48 kbit/s
+per channel, 16 kHz below 64, 20 kHz below 96, 22 kHz below 160 and at the top of the format
+(23.7 kHz) from 160. At the lower sample rates the same steps stop at the top of the format:
+21.8 kHz at 44.1 kHz (from 96 kbit/s per channel) and 15.8 kHz at 32 kHz (from 48).
 Rate control enforces both AC-3 regional bit budgets as well as the total frame size; sparse
 frames use bounded skip fields so auxiliary padding cannot violate the final-three-eighths
-constraint. LFE receives a stateful six-pole 120 Hz low-pass before analysis. The encoder
+constraint. A frame that cannot hold its short blocks' whole band codes them to the band end
+of its long blocks. LFE receives a stateful six-pole 120 Hz low-pass before analysis. The encoder
 does not use channel coupling, AHT, spectral extension, enhanced coupling or VBR; these are
 optional coding tools whose absence limits efficiency, particularly at low rates.
 The emitted dialogue normalization is 31 and no dynamic-range gain processing is requested.

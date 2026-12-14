@@ -229,9 +229,13 @@ fn round_trip(cfg: Config, input: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, Box<dyn 
     let mut packets = encoder.push(&input.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
     packets.extend(encoder.finish()?.packets);
     let mut decoder = super::super::Decoder::new();
+    // a 7.1 packet is two syncframes, which only the programme decoder puts together
+    let mut programme = super::super::program::ProgrammeDecoder::new(cfg.channel_layout());
     let mut decoded = vec![Vec::new(); input.len()];
     for packet in packets {
-        for (out, channel) in decoded.iter_mut().zip(decoder.decode(&packet.data)?.channels) {
+        let channels =
+            if cfg.mode == CodingMode::Surround71 { programme.decode(&packet.data)?.channels } else { decoder.decode(&packet.data)?.channels };
+        for (out, channel) in decoded.iter_mut().zip(channels) {
             out.extend(channel);
         }
     }
@@ -323,11 +327,18 @@ fn centred_stereo_spends_its_bits_on_the_sum() -> Result<(), Box<dyn std::error:
             noise + [2500.0, 3700.0, 6100.0].iter().map(|f| (std::f32::consts::TAU * f * t).sin() * 0.2).sum::<f32>()
         })
         .collect();
-    let stereo = Config { codec: Codec::Ac3, sample_rate: 48_000, bitrate_kbps: 192, mode: CodingMode::Stereo, lfe: false };
-    let mono = Config { bitrate_kbps: 96, mode: CodingMode::Mono, ..stereo };
+    let mono = Config { codec: Codec::Ac3, sample_rate: 48_000, bitrate_kbps: 96, mode: CodingMode::Mono, lfe: false };
     let reference = round_trip_snr(mono, std::slice::from_ref(&programme), 4096..44_000)?[0];
-    for snr in round_trip_snr(stereo, &[programme.clone(), programme.clone()], 4096..44_000)? {
-        assert!(snr > reference + 3.0, "stereo SNR {snr:.1} dB, mono at half the rate {reference:.1} dB");
+    // With an LFE channel (silent here) the pair is still rematrixed.
+    for (codec, lfe) in [(Codec::Ac3, false), (Codec::Ac3, true), (Codec::Eac3, true)] {
+        let stereo = Config { codec, bitrate_kbps: 192, mode: CodingMode::Stereo, lfe, ..mono };
+        let mut input = vec![programme.clone(), programme.clone()];
+        if lfe {
+            input.push(vec![0.0; programme.len()]);
+        }
+        for snr in &round_trip_snr(stereo, &input, 4096..44_000)?[..2] {
+            assert!(*snr > reference + 3.0, "{codec:?} LFE {lfe}: stereo SNR {snr:.1} dB, mono at half the rate {reference:.1} dB");
+        }
     }
     Ok(())
 }
@@ -408,6 +419,70 @@ fn short_blocks_keep_the_step_at_their_middle() -> Result<(), Box<dyn std::error
             let ratio = 10.0 * (energy_above_16k(&error, 4_096..44_000) / signal).log10();
             // about -49 dB with the step dropped, -59 dB with it coded
             assert!(ratio < -55.0, "{codec:?} {mode:?} {bitrate} kbit/s: error above 16 kHz {ratio:.1} dB below the signal");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_blocks_fit_the_lowest_rates() -> Result<(), Box<dyn std::error::Error>> {
+    // An impulse in every block, loud and quiet in turn: every block is short and has exponents of
+    // its own. Coded to the top of the band, those exponents alone take most of a 32 kbit/s mono
+    // frame, at 48 kHz the smallest there is. Such frames must still be coded, and decode.
+    let input: Vec<f32> = (0..6 * 1536)
+        .map(|n| match (n % 256, n / 256 % 2) {
+            (192, 0) => 0.8,
+            (192, _) => 0.0125,
+            _ => 0.0,
+        })
+        .collect();
+    for codec in [Codec::Ac3, Codec::Eac3] {
+        for (mode, lfe, bitrate) in [(CodingMode::Mono, false, 32), (CodingMode::DualMono, false, 64), (CodingMode::ThreeFrontTwoSurround, true, 160)]
+        {
+            let cfg = Config { codec, sample_rate: 48_000, bitrate_kbps: bitrate, mode, lfe };
+            let decoded = round_trip(cfg, &vec![input.clone(); cfg.channels()])?;
+            assert!(decoded.iter().all(|channel| channel.len() >= input.len() + 256), "{codec:?} {mode:?} {bitrate} kbit/s");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn transients_beside_an_lfe_fit_the_lowest_rates() -> Result<(), Box<dyn std::error::Error>> {
+    // The impulses of `short_blocks_fit_the_lowest_rates` in every full-bandwidth channel beside a
+    // steady 40 Hz tone in the LFE channel, in every layout that has one, each at its lowest rate.
+    // Coded to the top of the band, the short blocks do not fit the frame in any of these layouts
+    // but stereo and 7.1: the frame must be coded with a lower band, and decode.
+    let impulses: Vec<f32> = (0..5 * 1536).map(|n| if n % 256 == 192 { [0.8, 0.0125][n / 256 % 2] } else { 0.0 }).collect();
+    let tone: Vec<f32> = (0..impulses.len()).map(|n| (std::f32::consts::TAU * 40.0 * n as f32 / 48_000.0).sin() * 0.5).collect();
+    let energy = |signal: &[f32]| signal[1536..4 * 1536].iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+    for codec in [Codec::Ac3, Codec::Eac3] {
+        for (mode, lfe, bitrate) in [
+            (CodingMode::Mono, 1, 32),
+            (CodingMode::Stereo, 2, 64),
+            (CodingMode::ThreeFront, 3, 96),
+            (CodingMode::StereoSurround, 2, 96),
+            (CodingMode::ThreeFrontSurround, 3, 128),
+            (CodingMode::StereoTwoSurround, 2, 128),
+            (CodingMode::ThreeFrontTwoSurround, 3, 160),
+            (CodingMode::Surround71, 3, 384),
+        ] {
+            if codec == Codec::Ac3 && mode == CodingMode::Surround71 {
+                continue;
+            }
+            let cfg = Config { codec, sample_rate: 48_000, bitrate_kbps: bitrate, mode, lfe: true };
+            let mut input = vec![impulses.clone(); cfg.channels()];
+            input[lfe] = tone.clone();
+            let decoded = round_trip(cfg, &input).map_err(|e| format!("{codec:?} {mode:?} {bitrate} kbit/s: {e}"))?;
+            for (index, output) in decoded.iter().enumerate() {
+                let complete = output.len() >= impulses.len() + 256 && output.iter().all(|x| x.is_finite());
+                assert!(complete, "{codec:?} {mode:?} {bitrate} kbit/s, channel {index}");
+            }
+            // the other rates leave the LFE channel of such frames few bits or none
+            if (96..=160).contains(&bitrate) {
+                let level = 10.0 * (energy(&decoded[lfe][256..]) / energy(&tone)).log10();
+                assert!(level.abs() < 3.0, "{codec:?} {mode:?} {bitrate} kbit/s: the tone comes back at {level:.1} dB");
+            }
         }
     }
     Ok(())

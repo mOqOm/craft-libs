@@ -262,10 +262,10 @@ impl EsState {
                 self.split.random_access();
             }
         }
-        // a unit read from here gets this packet's payload as it is, unless the PES packet starts in
-        // it: the end of a header begun in an earlier packet counts in the unit's offset
-        let header = if pk.pusi { 0 } else { pk.payload.len().saturating_sub(bytes.len()) };
-        self.split.feed_after(pos, header, bytes);
+        // a packet that ends a PES header started in an earlier packet: the reader takes this
+        // packet's payload as it is, so the header bytes in front of the data are skipped there
+        let header = if pk.pusi { 0 } else { pk.payload.len() - bytes.len() };
+        self.split.feed_after(pos, header as u32, bytes);
     }
 }
 
@@ -794,7 +794,14 @@ impl Programs {
         while self.weight > MAX_STREAMS {
             // neither the first program nor the one taken
             let Some(last) = self.known.keys().copied().skip(1).rfind(|&k| Some(k) != self.taken) else { break };
-            self.weight -= self.known.remove(&last).map_or(0, |p| p.weight());
+            let Some(p) = self.known.remove(&last) else { break };
+            self.weight -= p.weight();
+            // a program listed after it may have the same PIDs and still fit
+            for pid in p.es.keys() {
+                if self.waiting.get(pid) == Some(&last) {
+                    self.waiting.remove(pid);
+                }
+            }
         }
     }
 
@@ -952,6 +959,19 @@ pub(crate) fn scan<S: ByteSource + ?Sized>(src: &S, packet_size: usize, sync_off
         None => programs.first_pcr_pid.and_then(|pid| programs.clocks.get(&pid)).and_then(ClockRange::range),
     };
     Ok(File { format: Format::Ts { packet_size, sync_offset }, streams, program: used.map(|(number, _)| number), pcr_range, warnings })
+}
+
+/// How many elementary stream bytes of PID `pid` the packet at `pos` holds, as [`read`] takes them
+/// from a unit's first packet. `None` when no packet of that PID that `read` would use starts there.
+pub(crate) fn packet_bytes<S: ByteSource + ?Sized>(src: &S, sync_offset: usize, pid: u16, pos: u64) -> Option<usize> {
+    let mut raw = [0u8; 188];
+    src.read_at(pos.checked_add(u64::try_from(sync_offset).ok()?)?, &mut raw).ok()?;
+    let pk = packet(&raw).ok()?;
+    if pk.pid != pid || skip_flags(&raw) != (false, false) {
+        return None;
+    }
+    let bytes = if pk.pusi { PesAsm::default().packet(true, pk.payload).1 } else { pk.payload };
+    Some(bytes.len())
 }
 
 /// Collect unit `u` of stream `st`: from the packet at `u.pos`, the PID's elementary-stream bytes.

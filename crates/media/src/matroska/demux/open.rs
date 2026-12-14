@@ -1,6 +1,6 @@
 //! Opening a file: the Segment walk, the sample index and `MkvFile` helpers.
 
-use super::block::{BlockRef, FrameRef, TrackIndex, expand, scan_cluster, track_index};
+use super::block::{BlockRef, FrameRef, TrackIndex, expand, parse_block_elem, scan_cluster, track_index};
 use super::io::{Cache, Hdr, Io};
 use super::{FrameBudget, MAX_EBML_HEADER, MAX_META, MAX_TRACKS, MkvFile, OpenOptions, RECOVERY_BUDGET, Resume, WIN, warn};
 use crate::matroska::ebml;
@@ -26,8 +26,10 @@ pub fn open<S: ByteSource>(src: S) -> Result<MkvFile> {
 ///
 /// A full index (`opts.index`, without `verify_crc` or an `index_limit`) is taken from the
 /// [`crate::matroska::IndexStore`] registered with [`crate::matroska::set_index_store`] when it
-/// holds this file's, and saved there after a scan (the crate's `matroska::index_store` module says
-/// how a file is known and its saved tables are checked).
+/// holds this file's, and saved there after a scan. A file that changed while its index was loaded
+/// is scanned, and one that changed during the scan is not saved. Only a source with a
+/// [`ByteSource::content_version`] (a file on disk) uses the store; see the `index_store` module
+/// for how a file is known and its saved tables are checked.
 pub fn open_with<S: ByteSource>(src: S, opts: &OpenOptions) -> Result<MkvFile> {
     let mut cache = Cache::default();
     open_stored(&src, opts, &mut cache)
@@ -40,19 +42,38 @@ pub(super) fn open_stored<S: ByteSource + ?Sized>(src: &S, opts: &OpenOptions, c
     let Some(store) = stored.then(index_store::index_store).flatten() else {
         return open_impl(src, opts, cache, None).map(|(file, _)| file);
     };
-    let key = index_store::key_of(src);
-    if let Some(saved) = key.as_deref().and_then(|key| store.load(key)).and_then(|bytes| index_store::decode(&bytes, src.len())) {
+    // The key of the file as it is now, and the content version it is made from.
+    let key_now = || {
+        let version = src.content_version()?;
+        Some((index_store::key_of(src, &version)?, version))
+    };
+    let mut keyed = key_now();
+    if let Some((key, version)) = &keyed
+        && let Some(saved) = store.load(key).and_then(|bytes| index_store::decode(&bytes, src.len()))
+    {
         let mut from_store = Cache::default();
-        // Tables that do not fit the file: scanned as if there were none.
-        if let Ok((file, _)) = open_impl(src, opts, &mut from_store, Some(saved)) {
+        let opened = open_impl(src, opts, &mut from_store, Some(saved));
+        if src.content_version().as_ref() != Some(version) {
+            // Written since the key was made: the saved tables may not be the ones of the bytes it
+            // holds now. The scan's are then kept under a key of the file as it is now.
+            keyed = key_now();
+        } else if let Ok((file, _)) = opened {
             *cache = from_store;
             return Ok(file);
         }
+        // Tables that do not fit the file: scanned as if there were none.
     }
+    // The scan reads the file anew: the window an earlier pass over this source kept (a Demuxer
+    // opened without an index) may hold bytes of the file before an edit, of another content
+    // version than the one the key was made from.
+    cache.forget_window();
     let (file, elements) = open_impl(src, opts, cache, None)?;
-    if let Some(key) = key.as_deref()
+    // A file whose content version changed during the scan (written meanwhile) is not saved: its
+    // tables may not be the ones of the bytes the key was made from.
+    if let Some((key, version)) = &keyed
         && file.indexed
         && file.index_end.is_none()
+        && src.content_version().as_ref() == Some(version)
     {
         let tracks: Vec<(u64, &[Sample], &[u32])> = file.tracks.iter().map(|t| (t.number, t.samples.as_slice(), t.sync.as_slice())).collect();
         store.save(key, &index_store::encode(&file.clusters, &tracks, &elements, &file.warnings, src.len()));
@@ -105,10 +126,10 @@ fn open_impl<S: ByteSource + ?Sized>(
     for e in Children::new(&hdr) {
         match e.id {
             DOC_TYPE => doc_type = ebml::string(e.data),
-            DOC_TYPE_VERSION => dtv = ebml::uint(e.data),
-            DOC_TYPE_READ_VERSION => dtrv = ebml::uint(e.data),
-            EBML_MAX_ID_LENGTH if ebml::uint(e.data) > 4 => return Err(Error::Unsupported("EBMLMaxIDLength > 4".into())),
-            EBML_MAX_SIZE_LENGTH if ebml::uint(e.data) > 8 => return Err(Error::Unsupported("EBMLMaxSizeLength > 8".into())),
+            DOC_TYPE_VERSION => dtv = ebml::uint(e.data).unwrap_or(dtv),
+            DOC_TYPE_READ_VERSION => dtrv = ebml::uint(e.data).unwrap_or(dtrv),
+            EBML_MAX_ID_LENGTH if ebml::uint(e.data).is_some_and(|v| v > 4) => return Err(Error::Unsupported("EBMLMaxIDLength > 4".into())),
+            EBML_MAX_SIZE_LENGTH if ebml::uint(e.data).is_some_and(|v| v > 8) => return Err(Error::Unsupported("EBMLMaxSizeLength > 8".into())),
             _ => {}
         }
     }
@@ -172,6 +193,38 @@ fn open_impl<S: ByteSource + ?Sized>(
     Ok((file, w.order))
 }
 
+/// Whether saved tables are those of `file`, whose headers were walked, as far as a few reads tell:
+/// the first saved cluster is the file's first, a spread of the clusters start at a Cluster, and a
+/// spread of every track's samples are frames of the track's own blocks, as the scan reads them.
+pub(super) fn fits<S: ByteSource + ?Sized>(io: &mut Io<'_, S>, file: &MkvFile, saved: &index_store::Saved) -> Result<bool> {
+    let seg_end = file.segment_end;
+    if saved.clusters.first().map(|c| c.offset) != file.first_cluster {
+        return Ok(false);
+    }
+    let cluster_id = CLUSTER.to_be_bytes();
+    for index in index_store::clusters_to_check(saved.clusters.len()) {
+        let Some(c) = saved.clusters.get(index) else { return Ok(false) };
+        if c.offset < file.segment_data_start || c.end > seg_end || io.peek(c.offset, 4)? != cluster_id {
+            return Ok(false);
+        }
+    }
+    // the blocks checked lie far apart: read their headers, not a window from each
+    io.avail = 0;
+    let lookup = track_index(&file.tracks);
+    for (track, (_, samples, _)) in saved.tracks.iter().enumerate() {
+        for index in index_store::samples_to_check(samples.len()) {
+            let Some(s) = samples.get(index) else { return Ok(false) };
+            let Some(h) = io.header(s.block_offset, seg_end)? else { return Ok(false) };
+            let block = parse_block_elem(io, &h, h.end(seg_end), 0, &lookup)?;
+            let same = |b: &BlockRef| b.track == track && b.frames.get(usize::from(s.lace)) == Some(&(s.offset, s.size)) && b.addition == s.addition;
+            if !block.as_ref().is_some_and(same) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 struct Walker<'o> {
     opts: &'o OpenOptions,
     /// Start and end of each level-1 element read.
@@ -179,8 +232,8 @@ struct Walker<'o> {
     /// The starts of the level-1 elements read, in the order they were read (what an
     /// [`crate::matroska::IndexStore`] keeps, so that an open from it reads them in the same order).
     order: Vec<u64>,
-    /// Headers walked for tables from an [`crate::matroska::IndexStore`]: the SeekHead's targets are
-    /// read after the elements the scan read ([`Walker::attach`]), as the scan read them.
+    /// Headers walked for tables from an [`crate::matroska::IndexStore`]: the SeekHead's targets
+    /// are read after the elements the scan read ([`Walker::attach`]), as the scan read them.
     defer_seek_head: bool,
     /// Bytes level-1 elements may still read or scan. Distinct elements do not overlap, so a
     /// valid file stays within its length; SeekHead entries pointing into one another do not.
@@ -318,8 +371,8 @@ impl Walker<'_> {
 
     /// Attaches tables saved by an earlier scan (an [`crate::matroska::IndexStore`]) to a file
     /// whose headers were walked: reads the level-1 elements that scan had read (Cues, Chapters,
-    /// Tags… after the clusters) in the order it read them and then what the SeekHead points at,
-    /// as the scan did, checks the saved tracks and clusters against the file, gives the file the
+    /// Tags… after the clusters) in the order it read them and then what the SeekHead points at, as
+    /// the scan did, checks the saved tracks and clusters against the file, gives the file the
     /// scan's warnings, and makes it indexed. Tables that do not fit are an error (the caller scans
     /// the file instead).
     fn attach<S: ByteSource + ?Sized>(&mut self, io: &mut Io<'_, S>, file: &mut MkvFile, saved: index_store::Saved) -> Result<()> {
@@ -339,12 +392,8 @@ impl Walker<'_> {
         if saved.tracks.len() != file.tracks.len() || saved.tracks.iter().zip(&file.tracks).any(|((number, _, _), t)| *number != t.number) {
             return Err(bad());
         }
-        let cluster_id = CLUSTER.to_be_bytes();
-        for index in index_store::clusters_to_check(saved.clusters.len()) {
-            let Some(c) = saved.clusters.get(index) else { return Err(bad()) };
-            if c.offset < file.segment_data_start || c.end > seg_end || io.peek(c.offset, 4)? != cluster_id {
-                return Err(bad());
-            }
+        if !fits(io, file, &saved)? {
+            return Err(bad());
         }
         file.clusters = saved.clusters;
         for (track, (_, samples, sync)) in file.tracks.iter_mut().zip(saved.tracks) {
@@ -494,7 +543,7 @@ impl Walker<'_> {
                             FILE_NAME => a.name = ebml::string(d),
                             FILE_MEDIA_TYPE => a.media_type = ebml::string(d),
                             FILE_DESCRIPTION => a.description = Some(ebml::string(d)),
-                            FILE_UID => a.uid = ebml::uint(d),
+                            FILE_UID => a.uid = ebml::uint(d).unwrap_or(a.uid),
                             _ => {}
                         }
                     }

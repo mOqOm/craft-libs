@@ -462,7 +462,9 @@ impl<F: Clone> Dpb<F> {
 
     /// Apply the MMCOs of the current picture (8.2.5.4). `field` is the parity of the current
     /// field in a field picture; `own` is the DPB index of the first field of the current
-    /// picture's frame when the current picture is a second field.
+    /// picture's frame when the current picture is a second field. `cur_long` gets the long-term
+    /// index of an MMCO 6; an MMCO after it that would mark the current picture as unused again is
+    /// an error, and so are different long-term indices for the two fields of a frame (7.4.3.3).
     fn apply_mmcos(
         &mut self,
         mmcos: &[Mmco],
@@ -524,16 +526,27 @@ impl<F: Clone> Dpb<F> {
                         .iter()
                         .enumerate()
                         .find_map(|(i, e)| views.iter().find(|&&p| marked(e, p, RefMark::Short) && pic_num(e, p) == pn).map(|&p| (i, p)));
+                    // The picture is missing (a loss, or a start in the middle of the stream): the
+                    // operation does nothing, as an MMCO 1 or 2 without its picture, and the index
+                    // stays with the picture that has it.
+                    let Some((t, p)) = target else { continue };
+                    // (the current picture may share its index only with the first field of its frame)
+                    ensure!(*cur_long != Some(m.long_term_frame_idx) || own == Some(t), "MMCO 3 takes the long-term index of the current picture");
+                    if let (Some(p), Some(e)) = (p, self.entries.get(t)) {
+                        let other_long = e.field_mark[p ^ 1] == RefMark::Long;
+                        ensure!(
+                            !other_long || e.long_term_frame_idx == m.long_term_frame_idx,
+                            "the fields of a frame get different long-term indices"
+                        );
+                    }
                     for (i, e) in self.entries.iter_mut().enumerate() {
                         // a field of the same frame as the target keeps its long-term index
-                        let own_frame = field.is_some() && target.is_some_and(|(t, _)| t == i);
+                        let own_frame = field.is_some() && t == i;
                         if e.any_field(RefMark::Long) && e.long_term_frame_idx == m.long_term_frame_idx && !own_frame {
                             e.unmark(RefMark::Long);
                         }
                     }
-                    if let Some((i, p)) = target
-                        && let Some(e) = self.entries.get_mut(i)
-                    {
+                    if let Some(e) = self.entries.get_mut(t) {
                         match p {
                             None => e.set_mark(RefMark::Long),
                             Some(p) => {
@@ -546,6 +559,7 @@ impl<F: Clone> Dpb<F> {
                 }
                 4 => {
                     let max = m.max_long_term_frame_idx_plus1;
+                    ensure!(cur_long.is_none_or(|idx| idx < max), "MMCO 4 excludes the long-term index of the current picture");
                     for e in &mut self.entries {
                         if e.any_field(RefMark::Long) && (max == 0 || e.long_term_frame_idx > max - 1) {
                             e.unmark(RefMark::Long);
@@ -554,6 +568,7 @@ impl<F: Clone> Dpb<F> {
                     self.max_long_term_frame_idx = if max == 0 { None } else { Some(max - 1) };
                 }
                 5 => {
+                    ensure!(cur_long.is_none(), "MMCO 5 after MMCO 6");
                     for e in &mut self.entries {
                         e.set_mark(RefMark::Unused);
                     }
@@ -576,8 +591,11 @@ impl<F: Clone> Dpb<F> {
                 _ => {}
             }
         }
-        // (the first field of the current frame waits for output, so it stays)
-        self.prune();
+        // (after the loop, because an MMCO 3 for the first field may come before or after the MMCO 6)
+        if let (Some(idx), Some(first)) = (*cur_long, own.and_then(|i| self.entries.get(i))) {
+            ensure!(!first.any_field(RefMark::Long) || first.long_term_frame_idx == idx, "the fields of a frame get different long-term indices");
+        }
+        // (mark_current prunes once the whole marking has succeeded)
         Ok(had5)
     }
 
@@ -593,8 +611,29 @@ impl<F: Clone> Dpb<F> {
 
     /// Reference marking of the current picture (8.2.5.1) apart from the case of a second field
     /// completing a reference field pair: runs the sliding window or the MMCOs and returns the
-    /// current picture's marking, its LongTermFrameIdx and whether MMCO 5 ran.
-    fn mark_current(
+    /// current picture's marking, its LongTermFrameIdx and whether MMCO 5 ran. When it fails, the
+    /// stored pictures keep the marking they had before (the operations ahead of the failing one
+    /// are undone), so the next picture finds the references it would without the failed one.
+    fn mark_current(&mut self, sh: &SliceHeader, limits: (u32, usize), own: Option<usize>) -> Result<(RefMark, u32, bool)> {
+        let saved: Vec<_> = self.entries.iter().map(|e| (e.field_mark, e.long_term_frame_idx)).collect();
+        let saved_max = self.max_long_term_frame_idx;
+        let marked = self.mark_current_unchecked(sh, limits, own);
+        if marked.is_err() {
+            // nothing is pruned before the marking succeeds, so the entries are the same
+            for (e, &(field_mark, idx)) in self.entries.iter_mut().zip(&saved) {
+                e.field_mark = field_mark;
+                e.long_term_frame_idx = idx;
+                e.sync_mark();
+            }
+            self.max_long_term_frame_idx = saved_max;
+        } else {
+            // (the first field of the current frame waits for output, so it stays)
+            self.prune();
+        }
+        marked
+    }
+
+    fn mark_current_unchecked(
         &mut self,
         sh: &SliceHeader,
         (max_frame_num, max_num_ref_frames): (u32, usize),
@@ -1016,6 +1055,171 @@ mod tests {
     const S: RefMark = RefMark::Short;
     const L: RefMark = RefMark::Long;
     const U: RefMark = RefMark::Unused;
+
+    /// MMCOs that fail part way (an MMCO 3 beyond the long-term limit after an MMCO 1, 4 and 3)
+    /// leave the stored pictures with the marks, long-term indices and limit of before, for a frame
+    /// and for the second field of a pair; the pictures the MMCO 1 unmarked stay too.
+    #[test]
+    fn a_failed_marking_keeps_the_earlier_marks() {
+        let mmco = |op, difference_of_pic_nums_minus1, long_term_frame_idx| Mmco {
+            op,
+            difference_of_pic_nums_minus1,
+            long_term_pic_num: 0,
+            long_term_frame_idx,
+            max_long_term_frame_idx_plus1: 4,
+        };
+        let stored = || {
+            let mut dpb: Dpb<u32> = Dpb::new();
+            dpb.max_long_term_frame_idx = Some(1);
+            for (id, frame_num) in [(1, 2), (2, 3)] {
+                let mut e = entry(id, frame_num, [S, S], [2 * id as i32; 2]);
+                e.needed_for_output = false;
+                dpb.entries.push(e);
+            }
+            dpb
+        };
+        let marks = |dpb: &Dpb<u32>| dpb.entries.iter().map(|e| (e.frame, e.field_mark, e.mark, e.long_term_frame_idx)).collect::<Vec<_>>();
+        let before = marks(&stored());
+        // a frame of frame_num 4: MMCO 1 picNumX 3 unmarks frame 2, MMCO 4 raises the limit to 3,
+        // MMCO 3 picNumX 2 gives frame 1 the index 3
+        let mut dpb = stored();
+        let mut sh = reference_slice();
+        sh.frame_num = 4;
+        sh.adaptive_ref_pic_marking = true;
+        sh.mmcos = vec![mmco(1, 0, 0), mmco(4, 0, 0), mmco(3, 1, 3), mmco(3, 0, 4)];
+        let mut out = Vec::new();
+        assert!(dpb.store_picture(&sh, 9, 10, (16, 4), meta(), &mut out).is_err());
+        assert_eq!(marks(&dpb), before);
+        assert_eq!(dpb.max_long_term_frame_idx, Some(1));
+        // the bottom field of frame_num 4 (CurrPicNum 9): MMCO 1 picNumX 7 unmarks the bottom
+        // field of frame 2, MMCO 3 picNumX 5 gives the bottom field of frame 1 the index 3
+        let mut dpb = stored();
+        store_field(&mut dpb, &field_slice(4, false, true, SliceType::P), 9, 10, 4, &mut out).unwrap();
+        let mut sh = field_slice(4, true, true, SliceType::P);
+        sh.adaptive_ref_pic_marking = true;
+        sh.mmcos = vec![mmco(1, 1, 0), mmco(4, 0, 0), mmco(3, 3, 3), mmco(3, 1, 4)];
+        assert!(store_field(&mut dpb, &sh, 10, 11, 4, &mut out).is_err());
+        assert_eq!(marks(&dpb)[..2], before[..]);
+        assert_eq!(dpb.max_long_term_frame_idx, Some(1));
+    }
+
+    /// An MMCO 3 whose short-term picture is missing changes nothing: the long-term index it names
+    /// stays with the picture that has it, and the current picture is stored, for a frame and for a
+    /// field.
+    #[test]
+    fn an_mmco_3_without_its_picture_takes_no_long_term_index() {
+        // difference_of_pic_nums_minus1 for a frame (picNumX 1) and for a top field (picNumX 4: the
+        // bottom field of frame_num 2, which is not a reference)
+        for (field_pic, marks, difference_of_pic_nums_minus1) in [(false, [L, L], 2), (true, [L, U], 4)] {
+            let mut dpb: Dpb<u32> = Dpb::new();
+            dpb.max_long_term_frame_idx = Some(0);
+            dpb.entries.push(entry(1, 2, marks, [2, 2]));
+            let mut sh = if field_pic { field_slice(4, false, true, SliceType::P) } else { reference_slice() };
+            sh.frame_num = 4;
+            sh.adaptive_ref_pic_marking = true;
+            sh.mmcos =
+                vec![Mmco { op: 3, difference_of_pic_nums_minus1, long_term_pic_num: 0, long_term_frame_idx: 0, max_long_term_frame_idx_plus1: 0 }];
+            let mut out = Vec::new();
+            if field_pic {
+                store_field(&mut dpb, &sh, 2, 8, 4, &mut out).unwrap();
+            } else {
+                dpb.store_picture(&sh, 2, 8, (16, 4), meta(), &mut out).unwrap();
+            }
+            let stored = if field_pic { [S, U] } else { [S, S] };
+            assert_eq!(dpb.entries.iter().map(|e| (e.frame, e.field_mark)).collect::<Vec<_>>(), [(1, marks), (2, stored)]);
+        }
+    }
+
+    /// No MMCO after an MMCO 6 may mark the current picture as unused (7.4.3.3): one that does fails
+    /// the marking, so no picture is stored with an index above MaxLongTermFrameIdx or with the index
+    /// of another picture. An MMCO 4 that allows the index and an MMCO 3 that gives it to the first
+    /// field of the same frame are fine.
+    #[test]
+    fn no_mmco_after_mmco_6_drops_the_current_picture() {
+        let mmco = |op, difference_of_pic_nums_minus1, max_long_term_frame_idx_plus1| Mmco {
+            op,
+            difference_of_pic_nums_minus1,
+            long_term_pic_num: 0,
+            long_term_frame_idx: 0,
+            max_long_term_frame_idx_plus1,
+        };
+        // the bottom field of frame_num 4 (CurrPicNum 9), after its top field (picNumX 8) and a
+        // frame of frame_num 3 (its bottom field: picNumX 7)
+        for (then, marks) in [(mmco(4, 0, 0), None), (mmco(3, 1, 0), None), (mmco(4, 0, 1), Some([S, L])), (mmco(3, 0, 0), Some([L, L]))] {
+            let mut dpb: Dpb<u32> = Dpb::new();
+            dpb.max_long_term_frame_idx = Some(1);
+            dpb.entries.push(entry(1, 3, [S, S], [2, 2]));
+            let mut out = Vec::new();
+            store_field(&mut dpb, &field_slice(4, false, true, SliceType::P), 2, 8, 4, &mut out).unwrap();
+            let mut sh = field_slice(4, true, true, SliceType::P);
+            sh.adaptive_ref_pic_marking = true;
+            let op = then.op;
+            sh.mmcos = vec![mmco(6, 0, 0), then];
+            let stored = store_field(&mut dpb, &sh, 3, 9, 4, &mut out);
+            assert_eq!(stored.is_ok(), marks.is_some(), "MMCO {op}: {stored:?}");
+            assert_eq!(dpb.entries[0].field_mark, [S, S]);
+            assert_eq!(dpb.entries[1].field_mark, marks.unwrap_or([S, U]), "MMCO {op}");
+            assert_eq!(dpb.max_long_term_frame_idx, Some(if marks.is_some() && op == 4 { 0 } else { 1 }));
+        }
+        // a frame, whose MMCO 5 would also drop the limit
+        let mut dpb: Dpb<u32> = Dpb::new();
+        dpb.max_long_term_frame_idx = Some(1);
+        dpb.entries.push(entry(1, 3, [S, S], [2, 2]));
+        let mut sh = reference_slice();
+        sh.frame_num = 4;
+        sh.adaptive_ref_pic_marking = true;
+        sh.mmcos = vec![mmco(6, 0, 0), mmco(5, 0, 0)];
+        assert!(dpb.store_picture(&sh, 2, 8, (16, 4), meta(), &mut Vec::new()).is_err());
+        assert_eq!((dpb.entries.len(), dpb.entries[0].mark, dpb.max_long_term_frame_idx), (1, S, Some(1)));
+    }
+
+    /// The two fields of a frame share one long-term index (7.4.3.3): a marking that gives them
+    /// different ones fails, in whatever order, and no field loses the index it had.
+    #[test]
+    fn the_fields_of_a_frame_share_one_long_term_index() {
+        let mmco = |op, difference_of_pic_nums_minus1, long_term_frame_idx| Mmco {
+            op,
+            difference_of_pic_nums_minus1,
+            long_term_pic_num: 0,
+            long_term_frame_idx,
+            max_long_term_frame_idx_plus1: 0,
+        };
+        // the bottom field of frame_num 4 (CurrPicNum 9): MMCO 3 for its top field (picNumX 8) and
+        // for the fields of the frame of frame_num 3 (picNumX 7 and 6)
+        let (first, earlier_bottom, earlier_top) = (|idx| mmco(3, 0, idx), |idx| mmco(3, 1, idx), |idx| mmco(3, 2, idx));
+        let current = |idx| mmco(6, 0, idx);
+        // the MMCOs of the top field, those of the bottom field, and the entry whose fields then share
+        // the index 1
+        for (top, bottom, shared) in [
+            (vec![], vec![current(0), first(1)], None),
+            (vec![], vec![first(1), current(0)], None),
+            (vec![], vec![current(1), first(1)], Some(1)),
+            (vec![], vec![first(1), current(1)], Some(1)),
+            (vec![current(1)], vec![current(0)], None),
+            (vec![current(1)], vec![current(1)], Some(1)),
+            (vec![], vec![earlier_bottom(0), earlier_top(1)], None),
+            (vec![], vec![earlier_bottom(1), earlier_top(1)], Some(0)),
+        ] {
+            let mut dpb: Dpb<u32> = Dpb::new();
+            dpb.max_long_term_frame_idx = Some(1);
+            dpb.entries.push(entry(1, 3, [S, S], [2, 2]));
+            let mut store = |bottom_field, mmcos: &[Mmco]| {
+                let mut sh = field_slice(4, bottom_field, true, SliceType::P);
+                sh.adaptive_ref_pic_marking = !mmcos.is_empty();
+                sh.mmcos = mmcos.to_vec();
+                let stored = store_field(&mut dpb, &sh, 2 + u32::from(bottom_field), 8, 4, &mut Vec::new());
+                (stored, dpb.entries.iter().map(|e| (e.field_mark, e.long_term_frame_idx)).collect::<Vec<_>>())
+            };
+            let (stored, before) = store(false, &top);
+            stored.unwrap();
+            let (stored, after) = store(true, &bottom);
+            assert_eq!(stored.is_ok(), shared.is_some(), "{bottom:?}: {stored:?}");
+            match shared {
+                Some(i) => assert_eq!(after[i], ([L, L], 1), "{bottom:?}"),
+                None => assert_eq!(after, before, "{bottom:?}"),
+            }
+        }
+    }
 
     #[test]
     fn complementary_reference_fields_share_one_frame_buffer() {

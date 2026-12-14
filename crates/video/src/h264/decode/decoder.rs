@@ -6,7 +6,7 @@
 //! jobs of later pictures block per row on the reference data they need, so several pictures decode
 //! concurrently (frame-level parallelism).
 
-use crate::h264::decode::dpb::{DecodedField, Dpb, Output, OutputMeta, RefMark};
+use crate::h264::decode::dpb::{DecodedField, Dpb, DpbEntry, Output, OutputMeta, RefMark};
 use crate::h264::decode::error::{Error, Result, ensure, invalid, unsupported};
 use crate::h264::decode::params::{Pps, Sps};
 use crate::h264::decode::picture::{Frame, FrameRef, MbKind, MbState, Planes, RefPic, RefSrc, Stored, chroma_crop};
@@ -102,7 +102,9 @@ pub struct Decoder {
     nal_length_size: Option<usize>,
     dpb: Dpb<Stored>,
     poc_state: PocState,
-    prev_ref_frame_num: u32,
+    /// PrevRefFrameNum (7.4.3). `None` at the start of decoding, until the first reference picture:
+    /// there is nothing to measure a frame_num gap from.
+    prev_ref_frame_num: Option<u32>,
     /// Pictures started by the current `decode` call (see [`MAX_PICTURES_PER_CALL`]).
     call_pictures: usize,
     pending: Option<PendingPic>,
@@ -176,7 +178,7 @@ impl Decoder {
             nal_length_size: None,
             dpb: Dpb::new(),
             poc_state: PocState::default(),
-            prev_ref_frame_num: 0,
+            prev_ref_frame_num: None,
             call_pictures: 0,
             pending: None,
             next_id: 1,
@@ -231,7 +233,7 @@ impl Decoder {
         self.nal_length_size = None;
         self.dpb = Dpb::new();
         self.poc_state = PocState::default();
-        self.prev_ref_frame_num = 0;
+        self.prev_ref_frame_num = None;
         self.pending = None;
         self.active_sps = None;
         self.ls_cache.clear();
@@ -476,6 +478,9 @@ impl Decoder {
             }
             self.start_picture(&sh, &sps, pts)?;
         }
+        if !sh.slice_type.is_intra() {
+            self.ensure_reference(&sh, &sps, pts);
+        }
         let ls = self.level_scale(&pps);
         let Some(pending) = self.pending.as_mut() else {
             return invalid("slice without a started picture");
@@ -570,19 +575,27 @@ impl Decoder {
         if self.call_pictures > MAX_PICTURES_PER_CALL {
             return Err(Error::Invalid("too many pictures in one chunk".into()));
         }
-        // Activate SPS; a change of resolution or sample format flushes the DPB. The pictures before
-        // the change are output even when an IDR picture asks for none (C.4.4 infers
+        // Activate SPS; a change of resolution or sample format flushes the DPB. So does another
+        // MaxFrameNum without an IDR picture: the pictures held are numbered in the old one. The
+        // pictures before the change are output even when an IDR picture asks for none (C.4.4 infers
         // no_output_of_prior_pics_flag 1 for the HRD there; its NOTE 3 asks decoders to do better).
         let fmt = pic_format(sps);
         let changed = match &self.active_sps {
             None => true,
-            Some(a) => a.width() != sps.width() || a.height() != sps.height() || a.max_dpb_frames() != sps.max_dpb_frames() || pic_format(a) != fmt,
+            Some(a) => {
+                a.width() != sps.width()
+                    || a.height() != sps.height()
+                    || a.max_dpb_frames() != sps.max_dpb_frames()
+                    || pic_format(a) != fmt
+                    || (!sh.idr && a.max_frame_num() != sps.max_frame_num())
+            }
         };
         if changed && self.active_sps.is_some() {
             let mut outs = Vec::new();
             self.dpb.flush(&mut outs);
             self.emit(outs);
             self.dpb.entries.clear();
+            self.prev_ref_frame_num = None;
         }
         self.active_sps = Some(sps.clone());
         self.dpb.capacity = sps.max_dpb_frames();
@@ -594,11 +607,11 @@ impl Decoder {
             let mut outs = Vec::new();
             self.dpb.idr(sh.no_output_of_prior_pics, &mut outs);
             self.emit(outs);
-            self.prev_ref_frame_num = 0;
-        } else {
+            self.prev_ref_frame_num = Some(0);
+        } else if let Some(prev) = self.prev_ref_frame_num {
             let max = sps.max_frame_num();
-            if sh.frame_num != self.prev_ref_frame_num && sh.frame_num != (self.prev_ref_frame_num + 1) % max {
-                let gap = (sh.frame_num + max - self.prev_ref_frame_num - 1) % max;
+            if sh.frame_num != prev && sh.frame_num != (prev + 1) % max {
+                let gap = (sh.frame_num + max - prev - 1) % max;
                 if gap > MAX_INFERRED_GAP_FRAMES {
                     return Err(Error::Invalid("frame number gap exceeds the supported reference limit".into()));
                 }
@@ -624,9 +637,9 @@ impl Decoder {
                     poc_state.set(state);
                 };
                 self.shared.stats.lock().map(|mut s| s.frame_num_gaps += 1).ok();
-                self.dpb.fill_frame_num_gap(self.prev_ref_frame_num, sh.frame_num, max, sps.max_num_ref_frames as usize, &mut make, &mut upd);
+                self.dpb.fill_frame_num_gap(prev, sh.frame_num, max, sps.max_num_ref_frames as usize, &mut make, &mut upd);
                 self.poc_state = poc_state.get();
-                self.prev_ref_frame_num = (sh.frame_num + max - 1) % max;
+                self.prev_ref_frame_num = Some((sh.frame_num + max - 1) % max);
             }
         }
         let poc = self.poc_state.compute(sh, sps);
@@ -643,6 +656,30 @@ impl Decoder {
         Ok(())
     }
 
+    /// Give an inter slice decoded before any reference picture (decoding started at a picture that
+    /// is not all intra, as in streams with a gradual refresh) a gray frame to predict from, as
+    /// D.2.8 infers for references that are not available after a random access. A second field
+    /// predicts from the first one of its frame instead, reference field or not.
+    fn ensure_reference(&mut self, sh: &SliceHeader, sps: &Sps, pts: i64) {
+        let usable = |e: &DpbEntry<Stored>| e.is_ref() || (sh.field_pic && e.open && e.frame_num == sh.frame_num);
+        if self.prev_ref_frame_num.is_some() || self.dpb.entries.iter().any(usable) {
+            return;
+        }
+        let (fmt, max) = (pic_format(sps), sps.max_frame_num());
+        let size = (sps.pic_width_in_mbs as usize, sps.frame_height_in_mbs() as usize);
+        let meta = Arc::new(output_meta(sps, pts, false));
+        let id = self.next_id;
+        self.next_id += 1;
+        // The lowest order count keeps it behind the decoded pictures in the lists of B slices.
+        let mut make = |_fnum: u32| {
+            let frame = if fmt.wide() { gap_frame::<u16>(id, None, size, fmt) } else { gap_frame::<u8>(id, None, size, fmt) };
+            (Stored::Frame(Arc::new(frame)), i32::MIN, meta.clone())
+        };
+        // One missing frame: the one before this picture.
+        let before = (sh.frame_num + max - 2) % max;
+        self.dpb.fill_frame_num_gap(before, sh.frame_num, max, sps.max_num_ref_frames as usize, &mut make, &mut |_| {});
+    }
+
     /// Start decoding the pending picture and do its reference marking / DPB insertion.
     fn submit_pending(&mut self) -> Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
@@ -651,7 +688,7 @@ impl Decoder {
         self.dispatch(frame.clone(), slices, draft);
         self.poc_state.update(&first, &poc);
         if first.nal_ref_idc != 0 {
-            self.prev_ref_frame_num = if first.has_mmco5() { 0 } else { first.frame_num };
+            self.prev_ref_frame_num = Some(if first.has_mmco5() { 0 } else { first.frame_num });
         }
         let meta = Arc::new(OutputMeta { draft, ..output_meta(&sps, pts, key) });
         let mut outs = Vec::new();

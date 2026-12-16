@@ -29,9 +29,9 @@ pub fn open<S: ByteSource>(src: S) -> Result<MkvFile> {
 /// holds this file's, and saved there after a scan. A file whose [`ByteSource::content_version`]
 /// is another one once its index is loaded is scanned, and one whose version is another one after
 /// the scan is not saved. A write that leaves the version as it was, or brings it back by then (on
-/// Windows, one that sets the modification time back), is not seen. Only a source with a content
-/// version (a file on disk) uses the store; see the `index_store` module for how a file is known
-/// and its saved tables are checked.
+/// Windows, one that sets the modification time back), is not seen. See the `index_store` module
+/// for how a file is known and its saved tables are checked; on this fork (not upstream) a source
+/// without a content version uses the store too.
 pub fn open_with<S: ByteSource>(src: S, opts: &OpenOptions) -> Result<MkvFile> {
     let mut cache = Cache::default();
     open_stored(&src, opts, &mut cache)
@@ -44,10 +44,15 @@ pub(super) fn open_stored<S: ByteSource + ?Sized>(src: &S, opts: &OpenOptions, c
     let Some(store) = stored.then(index_store::index_store).flatten() else {
         return open_impl(src, opts, cache, None).map(|(file, _)| file);
     };
-    // The key of the file as it is now, and the content version it is made from.
+    // The key of the file as it is now, and the content version it is made from. Fork-only: a
+    // source without a content version is known by its bytes.
     let key_now = || {
-        let version = src.content_version()?;
-        Some((index_store::key_of(src, &version)?, version))
+        let version = src.content_version();
+        let key = match &version {
+            Some(version) => index_store::key_of(src, version)?,
+            None => index_store::unversioned_key_of(src)?,
+        };
+        Some((key, version))
     };
     let mut keyed = key_now();
     if let Some((key, version)) = &keyed
@@ -55,7 +60,7 @@ pub(super) fn open_stored<S: ByteSource + ?Sized>(src: &S, opts: &OpenOptions, c
     {
         let mut from_store = Cache::default();
         let opened = open_impl(src, opts, &mut from_store, Some(saved));
-        if src.content_version().as_ref() != Some(version) {
+        if src.content_version() != *version {
             // Written since the key was made: the saved tables may not be the ones of the bytes it
             // holds now. The scan's are then kept under a key of the file as it is now.
             keyed = key_now();
@@ -73,10 +78,13 @@ pub(super) fn open_stored<S: ByteSource + ?Sized>(src: &S, opts: &OpenOptions, c
     // A file whose content version is another one after the scan (written meanwhile) is not saved:
     // its tables may not be the ones of the bytes the key was made from. A version that changed and
     // is back by now is not seen here.
+    // Fork-only: that of a source without a content version is saved only when its key is the same
+    // after the scan (it did not grow or change meanwhile, as far as the key tells).
     if let Some((key, version)) = &keyed
         && file.indexed
         && file.index_end.is_none()
-        && src.content_version().as_ref() == Some(version)
+        && src.content_version() == *version
+        && (version.is_some() || key_now().is_some_and(|(now, _)| now == *key))
     {
         let tracks: Vec<(u64, &[Sample], &[u32])> = file.tracks.iter().map(|t| (t.number, t.samples.as_slice(), t.sync.as_slice())).collect();
         store.save(key, &index_store::encode(&file.clusters, &tracks, &elements, &file.warnings, src.len()));

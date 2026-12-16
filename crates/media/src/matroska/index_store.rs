@@ -19,11 +19,17 @@
 //! [`ByteSource::content_version`]: for a file on disk, its modification time and what else the
 //! file system changes on a write. An open does not read the blocks the saved tables describe
 //! (that would read what the scan reads), so an edit between those 64 KiB that keeps the length is
-//! seen only through the content version. A source without one (an in-memory buffer, a
-//! [`crate::source::ReadSeekSource`]) does not use the store: it is scanned at every open. An edit
-//! that keeps the length, the first and last 64 KiB and the content version (on Windows, a write
-//! that sets the modification time back) is not seen: an open then gives the tables saved before
-//! it.
+//! seen only through the content version. An edit that keeps the length, the first and last 64 KiB
+//! and the content version (on Windows, a write that sets the modification time back) is not seen:
+//! an open then gives the tables saved before it.
+//!
+//! Fork-only (mOqOm/craft-libs `disccraft-*`): a source without a content version (an in-memory
+//! buffer, a [`crate::source::ReadSeekSource`], an app's own reader that cannot give one) uses the
+//! store too, under keys of their own that are never those of a source with a version. It is known
+//! by its length, its first and last 64 KiB and seven 4 KiB spans spread between them; an edit that
+//! keeps all of these is seen only when the check of the saved tables against the file below finds
+//! it. Its tables are saved only when these are the same after the scan as before it (a file that
+//! grew meanwhile, a recording still being written, is not saved).
 //!
 //! The same three tell one file from another; the store knows no path or name. Two sources that
 //! differ only between those 64 KiB and have the same content version are one file to it, and the
@@ -59,9 +65,9 @@ use crate::source::ByteSource;
 /// Where an app keeps Matroska indexes between runs (a directory, a database…).
 ///
 /// A file is known by its length, hashes of its first and last 64 KiB and the source's
-/// [`ByteSource::content_version`]. A source without a content version (an in-memory buffer) does
-/// not use the store, and an edit that changes none of these is not seen. Two files that have all
-/// of these in common are one file to the store.
+/// [`ByteSource::content_version`], and an edit that changes none of these is not seen. Two files
+/// that have all of these in common are one file to the store. Fork-only: a source without a
+/// content version is known by spans spread over the file in its place (see the module).
 pub trait IndexStore: Send + Sync {
     /// The index saved under `key`, when there is one.
     fn load(&self, key: &str) -> Option<Vec<u8>>;
@@ -109,6 +115,20 @@ const SAMPLE_CHECKS: usize = 16;
 /// hashes of its first and last [`KEY_WINDOW`] bytes and that version. `None` when those bytes
 /// cannot be read: the store is not used then.
 pub(crate) fn key_of<S: ByteSource + ?Sized>(src: &S, version: &[u8]) -> Option<String> {
+    keyed("mkv2", src, version)
+}
+
+/// Fork-only: the key of the file `src` holds when it has no [`ByteSource::content_version`], as
+/// [`key_of`] with spans spread over the file in place of the version (see
+/// [`crate::unversioned_key`]), under a prefix of its own, so that it is never the key of a source
+/// with a version. `None` when those bytes cannot be read: the store is not used then.
+pub(crate) fn unversioned_key_of<S: ByteSource + ?Sized>(src: &S) -> Option<String> {
+    let stand_in = crate::unversioned_key::stand_in(src, src.len())?;
+    keyed("mkv2u", src, &stand_in)
+}
+
+/// [`key_of`] under `prefix`.
+fn keyed<S: ByteSource + ?Sized>(prefix: &str, src: &S, version: &[u8]) -> Option<String> {
     let len = src.len();
     let head_len = usize::try_from(len.min(KEY_WINDOW)).ok()?;
     let mut head = vec![0u8; head_len];
@@ -118,7 +138,7 @@ pub(crate) fn key_of<S: ByteSource + ?Sized>(src: &S, version: &[u8]) -> Option<
     src.read_at(tail_start, &mut tail).ok()?;
     let first = fnv1a(0xcbf2_9ce4_8422_2325, &[&head, &tail, &len.to_le_bytes(), version]);
     let second = fnv1a(0x8422_2325_cbf2_9ce4 ^ len, &[&tail, &len.to_le_bytes(), &head, version]);
-    Some(format!("mkv2-{len:x}-{first:016x}{second:016x}"))
+    Some(format!("{prefix}-{len:x}-{first:016x}{second:016x}"))
 }
 
 /// FNV-1a (64-bit) of `parts` one after another, from `seed`.

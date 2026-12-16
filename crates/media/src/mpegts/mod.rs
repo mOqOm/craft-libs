@@ -525,9 +525,9 @@ impl File {
 /// holds this file's, and saved there after a scan. A file whose [`ByteSource::content_version`]
 /// is another one once its index is loaded is scanned, and one whose version is another one after
 /// the scan is not saved. A write that leaves the version as it was, or brings it back by then (on
-/// Windows, one that sets the modification time back), is not seen. Only a source with a content
-/// version (a file on disk) uses the store; see the store for how a file is known and its saved
-/// index checked.
+/// Windows, one that sets the modification time back), is not seen. See the store for how a file
+/// is known and its saved index checked; on this fork (not upstream) a source without a content
+/// version uses the store too.
 pub fn open<S: ByteSource + ?Sized>(src: &S) -> Result<File> {
     let Some(store) = index_store::index_store() else { return scan(src, read_head(src)?.1) };
     let mut known = Known::read(src)?;
@@ -553,11 +553,19 @@ pub fn open<S: ByteSource + ?Sized>(src: &S) -> Result<File> {
     // back by now is not seen here.
     if let Some(key) = known.key.as_deref()
         && src.content_version() == known.version
+        && (known.version.is_some() || unchanged_without_version(src, key))
         && let Some(bytes) = index_store::encode(&file, known.len)
     {
         store.save(key, &bytes);
     }
     Ok(file)
+}
+
+/// Fork-only: whether a source without a content version still has the key `key` after a scan, so
+/// that the index of a file that grew or was written during the scan (a recording still being
+/// written) is not saved under the key it had before.
+fn unchanged_without_version<S: ByteSource + ?Sized>(src: &S, key: &str) -> bool {
+    Known::read(src).ok().and_then(|now| now.key).as_deref() == Some(key)
 }
 
 /// How many times [`open`] reads the start and end of a file again because the file was written
@@ -571,7 +579,7 @@ struct Known {
     version: Option<Vec<u8>>,
     format: Format,
     len: u64,
-    /// The key of its index in a store. `None` without a content version.
+    /// The key of its index in a store. `None` when the bytes it is made from cannot be read.
     key: Option<String>,
 }
 
@@ -580,7 +588,11 @@ impl Known {
         let version = src.content_version();
         let (head, format) = read_head(src)?;
         let len = src.len();
-        let key = version.as_deref().and_then(|version| index_store::key_of(src, len, &head, version));
+        let key = match version.as_deref() {
+            Some(version) => index_store::key_of(src, len, &head, version),
+            // Fork-only: a source without a content version is known by its bytes.
+            None => index_store::unversioned_key_of(src, len, &head),
+        };
         Ok(Known { version, format, len, key })
     }
 }

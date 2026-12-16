@@ -1645,7 +1645,7 @@ impl Drop for Registered {
 /// start at their stream's packets in the file, or that was damaged in the store, is not used: the
 /// file is scanned again and saved again. For a transport stream (192-byte packets, garbage that
 /// loses sync once), a program stream, and a transport stream of Opus (with a trim), AV1 and
-/// MPEG-4 Part 2. A buffer without a content version does not use the store.
+/// MPEG-4 Part 2. (A source without a content version: the fork-only tests below.)
 #[test]
 fn an_index_store_keeps_the_scan() {
     let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1676,9 +1676,6 @@ fn an_index_store_keeps_the_scan() {
         assert_eq!(store.counts(), (1, 1));
         assert_eq!(format!("{:?}", open(&versioned).unwrap()), expected);
         assert_eq!(store.counts(), (2, 1));
-        // A buffer without a content version is scanned, and the store is not asked.
-        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
-        assert_eq!(store.counts(), (2, 1));
         // A unit moved off its packet (an index saved whole, its checksum matching): scanned again,
         // and saved again.
         store.change(|saved| {
@@ -1701,6 +1698,138 @@ fn an_index_store_keeps_the_scan() {
         assert_eq!(store.counts(), (6, 3));
         drop(registered);
     }
+}
+
+/// Fork-only: a source without a content version (a plain buffer) uses the store too, under a key
+/// of its own: its index is saved after a scan and taken from the store at the next open, which
+/// gives the same `File`. A source with a version over the same bytes neither finds that index nor
+/// replaces it. A saved index that does not fit the file, or that was damaged in the store, is not
+/// used: the file is scanned again and saved again.
+#[test]
+fn a_source_without_a_content_version_reuses_its_saved_index() {
+    let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ps = work_tests::big_program_stream(false, 40).0;
+    for data in [spread_frames(0, 0), ps, opus_av1_mpeg4::seed()] {
+        let expected = format!("{:?}", open(&data).unwrap());
+        let store = std::sync::Arc::new(CountingStore::new());
+        let registered = Registered::new(store.clone());
+        // Scanned and saved; then taken from the store: the same file.
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(store.counts(), (1, 1));
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(store.counts(), (2, 1));
+        // A unit moved off its packet (an index saved whole, its checksum matching): scanned again,
+        // and saved again.
+        store.change(|saved| {
+            let mut file = index_store::decode(saved, data.len() as u64).unwrap();
+            file.streams[0].units[0].pos += 1;
+            *saved = index_store::encode(&file, data.len() as u64).unwrap();
+        });
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(store.counts(), (3, 2));
+        // An index damaged in the store (its checksum does not match): scanned again, saved again.
+        store.change(|saved| {
+            let middle = saved.len() / 2;
+            saved[middle] ^= 0x10;
+        });
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(store.counts(), (4, 3));
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(store.counts(), (5, 3));
+        // The same bytes with a content version: another key, scanned and saved beside it.
+        assert_eq!(format!("{:?}", open(&Versioned(&data)).unwrap()), expected);
+        assert_eq!(store.counts(), (6, 4));
+        let keys: Vec<String> = store.kept.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.iter().any(|k| k.starts_with("mpegts2u-")) && keys.iter().any(|k| k.starts_with("mpegts2-")), "{keys:?}");
+        assert_eq!(format!("{:?}", open(&data).unwrap()), expected);
+        assert_eq!(format!("{:?}", open(&Versioned(&data)).unwrap()), expected);
+        assert_eq!(store.counts(), (8, 4));
+        drop(registered);
+    }
+}
+
+/// Fork-only: a source without a content version whose bytes changed in the middle (the length,
+/// the first and last 64 KiB and the spans its key reads as they were, so its key is the same) is
+/// scanned again when the check of the saved units against the file sees the change, and the index
+/// of the new bytes is saved: here every packet between those spans moved to a PID the program
+/// does not have.
+#[test]
+fn a_source_without_a_content_version_changed_in_the_middle_is_scanned_again() {
+    let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = spread_frames(0, 0);
+    let len = before.len() as u64;
+    let window = 64 * 1024u64;
+    let spans = crate::unversioned_key::sampled(len);
+    let kept = |at: u64, n: u64| at < window || at + n > len - window || spans.iter().any(|&(s, l)| at < s + l && s < at + n);
+    let mut after = before.clone();
+    let mut moved = 0;
+    for at in (0..len).step_by(188) {
+        let p = &mut after[at as usize..at as usize + 188];
+        assert_eq!(p[0], 0x47);
+        let pid = u16::from(p[1] & 0x1F) << 8 | u16::from(p[2]);
+        if pid == 0x1011 && !kept(at, 188) {
+            p[1] = (p[1] & 0xE0) | 0x01;
+            p[2] = 0x55;
+            moved += 1;
+        }
+    }
+    assert!(moved > 100, "{moved}");
+    let head = |data: &[u8]| data[..64 * 1024].to_vec();
+    let key = |data: &[u8]| index_store::unversioned_key_of(data, len, &head(data)).unwrap();
+    assert_eq!(key(&before), key(&after));
+    let scan_before = format!("{:?}", open(&before).unwrap());
+    let scan_after = format!("{:?}", open(&after).unwrap());
+    assert_ne!(scan_before, scan_after);
+    let store = std::sync::Arc::new(CountingStore::new());
+    let registered = Registered::new(store.clone());
+    assert_eq!(format!("{:?}", open(&before).unwrap()), scan_before);
+    assert_eq!(format!("{:?}", open(&before).unwrap()), scan_before);
+    assert_eq!(store.counts(), (2, 1));
+    // The same key: the saved index is loaded, does not fit, and the file is scanned and saved.
+    assert_eq!(format!("{:?}", open(&after).unwrap()), scan_after);
+    assert_eq!(store.counts(), (3, 2));
+    assert_eq!(format!("{:?}", open(&after).unwrap()), scan_after);
+    assert_eq!(store.counts(), (4, 2));
+    drop(registered);
+}
+
+/// Fork-only: a source without a content version that grows while it is scanned (a recording
+/// still being written) gives what the scan read, and that is not saved under the key it had before.
+#[test]
+fn a_source_without_a_content_version_that_grows_during_the_scan_is_not_saved() {
+    /// `data`, `len` bytes of it until a read longer than those its key is made from (the scan's).
+    struct Growing<'a> {
+        data: &'a [u8],
+        len: std::sync::atomic::AtomicU64,
+    }
+    impl ByteSource for Growing<'_> {
+        fn len(&self) -> u64 {
+            self.len.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if buf.len() > 4096 && buf.len() != 64 * 1024 {
+                self.len.store(self.data.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.data[..self.len() as usize].read_at(offset, buf)
+        }
+    }
+    let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let data = spread_frames(0, 0);
+    let expected = format!("{:?}", open(&data).unwrap());
+    let start = (data.len() as u64 - 40 * 188) / 188 * 188;
+    let store = std::sync::Arc::new(CountingStore::new());
+    let registered = Registered::new(store.clone());
+    let growing = Growing { data: &data, len: start.into() };
+    open(&growing).unwrap();
+    assert_eq!(growing.len(), data.len() as u64);
+    assert_eq!(store.counts(), (1, 0));
+    // Once it stays as it is, it is saved, then taken from the store.
+    assert_eq!(format!("{:?}", open(&growing).unwrap()), expected);
+    assert_eq!(store.counts(), (2, 1));
+    assert_eq!(format!("{:?}", open(&growing).unwrap()), expected);
+    assert_eq!(store.counts(), (3, 1));
+    drop(registered);
 }
 
 /// The index of `data` is saved, then changed in the store by `change` and saved whole (its checksum
@@ -1945,8 +2074,9 @@ impl IndexStore for EditingStore {
 }
 
 /// The file `before` becomes `after`, its content version changing with it, while the store loads
-/// its index: the open gives what a scan of `after` gives. That is saved under the key of `after`,
-/// or not at all when the source can no longer tell its version; the index of `before` stays.
+/// its index: the open gives what a scan of `after` gives. That is saved under the key of `after`
+/// (fork-only: when the source can no longer tell its version, under the key of its bytes; upstream
+/// does not save it then); the index of `before` stays.
 fn edited_during_the_load(before: &[u8], after: &[u8]) {
     use std::sync::atomic::Ordering::SeqCst;
     let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1954,7 +2084,6 @@ fn edited_during_the_load(before: &[u8], after: &[u8]) {
     let scan_after = format!("{:?}", open(after).unwrap());
     assert_ne!(scan_before, scan_after);
     for after_version in [Some(vec![2]), None] {
-        let versioned = after_version.is_some();
         let edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let source = EditedBetweenReads { before, after, after_version, edited: edited.clone() };
         let store = std::sync::Arc::new(EditingStore { store: CountingStore::new(), edits: Default::default(), edited: edited.clone() });
@@ -1967,12 +2096,12 @@ fn edited_during_the_load(before: &[u8], after: &[u8]) {
         store.edits.store(true, SeqCst);
         assert_eq!(format!("{:?}", open(&source).unwrap()), scan_after);
         assert!(edited.load(SeqCst));
-        assert_eq!(store.store.counts(), (3, if versioned { 2 } else { 1 }));
+        assert_eq!(store.store.counts(), (3, 2));
         // The next open of either takes its own index from the store.
         assert_eq!(format!("{:?}", open(&source).unwrap()), scan_after);
         edited.store(false, SeqCst);
         assert_eq!(format!("{:?}", open(&source).unwrap()), scan_before);
-        assert_eq!(store.store.counts(), if versioned { (5, 2) } else { (4, 1) });
+        assert_eq!(store.store.counts(), (5, 2));
         drop(registered);
     }
 }

@@ -51,6 +51,9 @@ pub mod mxf;
 pub mod ogg;
 pub mod source;
 pub mod timing;
+// Fork-only: the index stores' key of a source without a content version.
+#[cfg(any(feature = "mpegts", feature = "matroska"))]
+mod unversioned_key;
 #[cfg(feature = "vmd")]
 pub mod vmd;
 

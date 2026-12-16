@@ -832,9 +832,12 @@ let au: Vec<u8> = file.read_unit(&bytes, v, 0)?; // the first access unit
   `mpegts::set_index_store`; `open` then takes a file's `File` from the store when it has one, and
   saves it there after a scan. A file is known by its length, hashes of its first and last 64 KiB,
   and the source's `ByteSource::content_version` (for a file on disk: its modification time and
-  what else the file system changes on a write). A source without one (an in-memory buffer, a
-  `ReadSeekSource`) is scanned at every open, and an edit that changes none of these (on Windows,
-  a write that sets the modification time back) is not seen. Two files that have all of these in
+  what else the file system changes on a write). An edit that changes none of these (on Windows,
+  a write that sets the modification time back) is not seen. Fork-only (mOqOm/craft-libs
+  `disccraft-*`, also for Matroska): a source without a content version (an in-memory buffer, a
+  `ReadSeekSource`, an app's own reader) uses the store too, under keys of its own, known by its
+  length, its first and last 64 KiB and seven 4 KiB spans between them, and saved only when these
+  are the same after the scan. Two files that have all of these in
   common are one file to the store, so a source of an app's own must give versions unique to the
   file. A file whose content version changed
   while its index was loaded (written meanwhile) is scanned, and one whose version is another one

@@ -478,7 +478,8 @@ fn scanned(f: &MkvFile) -> String {
 /// its Tags after them, in an unknown-size Segment). Tables that do not fit the file, or that were
 /// damaged in the store, are not used: it is scanned again (and saved again). Elements after the
 /// clusters are read in the scan's order, not first those the SeekHead points at, and the scan's
-/// warnings come back with the tables. A buffer without a content version does not use the store.
+/// warnings come back with the tables. (A source without a content version: the fork-only tests
+/// below.)
 #[test]
 fn an_index_store_keeps_the_scan() {
     let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -496,11 +497,12 @@ fn an_index_store_keeps_the_scan() {
     // Taken from the store: the same file.
     let second = open_with(Versioned(&bytes), &plain).unwrap();
     assert_eq!(counts(), (2, 1));
-    // A buffer without a content version is scanned, and nothing is saved for it.
+    // Fork-only: a buffer without a content version is kept under a key of its own, and neither
+    // finds nor replaces the tables of the versioned source.
     let plain_buffer = open_with(&bytes[..], &plain).unwrap();
     assert_eq!(scanned(&plain_buffer), scanned(&reference));
     assert_eq!(counts(), (2, 1));
-    assert_eq!(store.kept.lock().unwrap().len(), 1);
+    assert_eq!(store.kept.lock().unwrap().len(), 2);
     assert_eq!(scanned(&first), scanned(&reference));
     assert_eq!(scanned(&second), scanned(&reference));
     assert_eq!(second.info.title.as_deref(), Some("Synthetic"));
@@ -865,6 +867,88 @@ fn a_file_edited_in_the_middle_is_not_taken_from_the_store() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Fork-only: a source without a content version (a plain buffer) uses the store too, under a key
+/// of its own: its tables are saved after a scan and taken from the store at the next open, which
+/// gives the same file. A source with a version over the same bytes neither finds those tables nor
+/// replaces them. Tables damaged in the store are not used: the file is scanned and saved again.
+#[test]
+fn a_source_without_a_content_version_reuses_its_saved_tables() {
+    let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bytes = synthetic();
+    let plain = OpenOptions { index: true, verify_crc: false, index_limit: None };
+    let reference = scanned(&open_with(&bytes[..], &plain).unwrap());
+    let key = crate::matroska::index_store::unversioned_key_of(&bytes[..]).unwrap();
+    assert!(key.starts_with("mkv2u-"), "{key}");
+    assert_ne!(Some(&key), store_key(&Versioned(&bytes)).as_ref());
+    let store = std::sync::Arc::new(CountingStore::new(key.clone()));
+    let registered = Registered::new(store.clone());
+    // Scanned and saved; then taken from the store: the same file.
+    assert_eq!(scanned(&open_with(&bytes[..], &plain).unwrap()), reference);
+    assert_eq!(store.counts(), (1, 1));
+    assert_eq!(scanned(&open_with(&bytes[..], &plain).unwrap()), reference);
+    assert_eq!(store.counts(), (2, 1));
+    // A Demuxer over it opens through the store too.
+    assert_eq!(scanned(Demuxer::new(&bytes[..]).unwrap().file()), reference);
+    assert_eq!(store.counts(), (3, 1));
+    // The same bytes with a content version: another key.
+    assert_eq!(scanned(&open_with(Versioned(&bytes), &plain).unwrap()), reference);
+    assert_eq!(store.counts(), (3, 1));
+    assert_eq!(store.kept.lock().unwrap().len(), 2);
+    // Tables damaged in the store (their checksum does not match): scanned again, saved again.
+    {
+        let mut kept = store.kept.lock().unwrap();
+        let saved = kept.get_mut(&key).unwrap();
+        let middle = saved.len() / 2;
+        saved[middle] ^= 0x10;
+    }
+    assert_eq!(scanned(&open_with(&bytes[..], &plain).unwrap()), reference);
+    assert_eq!(store.counts(), (4, 2));
+    assert_eq!(scanned(&open_with(&bytes[..], &plain).unwrap()), reference);
+    assert_eq!(store.counts(), (5, 2));
+    drop(registered);
+}
+
+/// Fork-only: a source without a content version whose bytes changed in the middle (the length,
+/// the first and last 64 KiB and the spans its key reads as they were, so its key is the same) is
+/// scanned again when the check of the saved tables against the file sees the change, and the
+/// tables of the new bytes are saved: here a block in the middle names another track.
+#[test]
+fn a_source_without_a_content_version_changed_in_the_middle_is_scanned_again() {
+    let _serial = STORE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = spread_clusters(6, 40_000, 3, 0);
+    let len = before.len() as u64;
+    let window = 64 * 1024u64;
+    let spans = crate::unversioned_key::sampled(len);
+    let plain = OpenOptions::default();
+    let file = open_with(&before[..], &plain).unwrap();
+    // The track number of a block between the first and last 64 KiB and outside the spans.
+    let at = file.tracks[0]
+        .samples
+        .iter()
+        .map(|s| s.offset - 4)
+        .find(|&at| at >= window && at < len - window && !spans.iter().any(|&(s, l)| at >= s && at < s + l))
+        .unwrap();
+    assert_eq!(before[at as usize], 0x81);
+    let mut after = before.clone();
+    after[at as usize] = 0x82;
+    let key = |data: &[u8]| crate::matroska::index_store::unversioned_key_of(data).unwrap();
+    assert_eq!(key(&before), key(&after));
+    let scan_before = scanned(&file);
+    let scan_after = scanned(&open_with(&after[..], &plain).unwrap());
+    assert_ne!(scan_before, scan_after);
+    let store = std::sync::Arc::new(CountingStore::new(key(&before)));
+    let registered = Registered::new(store.clone());
+    assert_eq!(scanned(&open_with(&before[..], &plain).unwrap()), scan_before);
+    assert_eq!(scanned(&open_with(&before[..], &plain).unwrap()), scan_before);
+    assert_eq!(store.counts(), (2, 1));
+    // The same key: the saved tables are loaded, do not fit, and the file is scanned and saved.
+    assert_eq!(scanned(&open_with(&after[..], &plain).unwrap()), scan_after);
+    assert_eq!(store.counts(), (3, 2));
+    assert_eq!(scanned(&open_with(&after[..], &plain).unwrap()), scan_after);
+    assert_eq!(store.counts(), (4, 2));
+    drop(registered);
+}
+
 /// A file written while it is read: `before` with content version 1 until a read reaches between
 /// its first and last 64 KiB, then `after` with content version 2.
 struct EditedWhileRead<'a> {
@@ -992,8 +1076,9 @@ impl crate::matroska::IndexStore for EditingStore {
 /// A file edited (one block's timestamp, its content version changing with it) while the store
 /// loads its tables is scanned: the open gives the edited file's sample times, not the saved ones.
 /// So does a Demuxer that builds its index then, though its read window still holds the small file
-/// as it was. The tables go under the edited file's key, or nowhere when the source can no longer
-/// tell its version, and those of the file before the edit stay.
+/// as it was. The tables go under the edited file's key (fork-only: when the source can no longer
+/// tell its version, under the key of its bytes; upstream saves them nowhere then), and those of
+/// the file before the edit stay.
 #[test]
 fn a_file_edited_during_the_load_is_scanned() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1028,7 +1113,9 @@ fn a_file_edited_during_the_load_is_scanned() {
         demuxer.build_index().unwrap();
         assert!(edited.load(SeqCst));
         assert_eq!(scanned(demuxer.file()), scan_after);
-        let mut keys: Vec<String> = [Some(key), store_key(&source)].into_iter().flatten().collect();
+        // Fork-only: a source that can no longer tell its version is kept under the key of its bytes.
+        let edited_key = store_key(&source).or_else(|| crate::matroska::index_store::unversioned_key_of(&source));
+        let mut keys: Vec<String> = [Some(key), edited_key].into_iter().flatten().collect();
         // Back as it was: the tables saved first.
         edited.store(false, SeqCst);
         assert_eq!(scanned(&open_with(&source, &plain).unwrap()), scan_before);

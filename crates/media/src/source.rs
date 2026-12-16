@@ -22,7 +22,9 @@ pub trait ByteSource {
     /// Which version of its bytes the source holds, for what an app keeps about a source between
     /// runs (the containers' index stores): a value that changes whenever the bytes may have
     /// changed, compared only for equality. `None`, the default, when the source cannot tell; what
-    /// was kept about it is then not used.
+    /// was kept about it is then not used. (Fork-only, mOqOm/craft-libs `disccraft-*`: the index
+    /// stores of `mpegts` and `matroska` know a source without one by spans of its bytes instead,
+    /// and check what they kept against the file as for any source.)
     ///
     /// The value must tell one source from another too: sources whose bytes differ must give
     /// different values. A store knows a source only by this value and by its length, start and

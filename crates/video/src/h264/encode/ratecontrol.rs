@@ -762,11 +762,12 @@ impl RateControl {
     }
 
     /// 1-pass ABR: forget what the frames coded so far taught the rate model, and let the next frame set the virtual
-    /// history as the first one did (with a plan of the whole clip, no cheaper than the scan finds the frames after it). After an opening that is all but empty (black, a plain card) they say nothing
-    /// about the picture that follows: their sizes are headers and skipped macroblocks, so the model took that
-    /// picture, often a whole IDR, for nearly free as well, and planned several seconds' bits for it. The bits
-    /// spent so far, and those left unspent, still count in the overflow correction, as do those of the B-frames
-    /// planned before that picture and not yet coded.
+    /// history as the first one did (with a plan of the whole clip, no cheaper than the scan finds the frames after
+    /// it). After an opening that is all but empty (black, a plain card) they say nothing about the picture that
+    /// follows: their sizes are headers and skipped macroblocks, so the model took that picture, often a whole IDR, for
+    /// nearly free as well, and planned several seconds' bits for it. The bits spent so far, and those left unspent,
+    /// still count in the overflow correction, as do those of the B-frames planned before that picture and not yet
+    /// coded.
     fn start_over(&mut self) {
         self.coef = INITIAL_COEF;
         self.coef_n = [0; 4];

@@ -52,14 +52,26 @@ fn cfg(profile: Profile, preset: Preset, rate: RateControl) -> EncoderConfig {
 /// The two bitrate cases have changed since, with the one-pass rate control's spread over the GOP (#5350), and the
 /// High cases with rate-distortion optimised quantisation and intra size decisions, and the High VBR case again with
 /// one-pass P and B-frames measured against their references. The Balanced and Quality cases have changed with the
-/// macroblock tree, and the High ones again with B-frames kept as references.
+/// macroblock tree, and the High ones again with B-frames kept as references, again with inter blocks no longer
+/// decimated after rate-distortion optimised quantisation, and again with B_Skip accepted at once only for all but exact
+/// direct predictions. The Quality case has changed again with B_8x8 macroblocks, and all but the Speed one with the
+/// default adaptive quantisation strength going from 0.6 to 0.15, and the High ones again with rate-distortion decisions
+/// weighing bits at 0.7 of the lambda, and again with the inter transform size chosen by rate-distortion cost; the
+/// Quality one again with P partitions chosen by rate-distortion cost, and the one-pass VBR and CBR ones with one-pass
+/// rate control spending ahead what the frames in its lookahead are expected to leave unspent; the High ones again with
+/// B macroblocks coded B_Skip when the direct prediction without its residual costs less by rate-distortion cost; the
+/// B-frame ones (all but the Baseline one) with bi-predicted blocks weighted by their references' distances, and the
+/// High ones again with the two vectors of 16x16 bi-predictions refined together; the Balanced ones with the intra
+/// candidate analysed in every P macroblock; the one-pass VBR and CBR ones again with I frames given their quantiser
+/// by what the P frame after them costs to predict, and the Balanced and Quality ones again with the macroblock tree's
+/// offsets going down to -9.
 #[test]
 fn coded_slices_are_pinned() {
     let cases = [
-        ("high balanced crf", cfg(Profile::High, Preset::Balanced, RateControl::Crf(23.0)), 0x92f8_b094_7cdb_c363u64),
-        ("high quality vbr", cfg(Profile::High, Preset::Quality, RateControl::Vbr { target_kbps: 800, max_kbps: 1200 }), 0x5e1f_6de3_d84e_e5e4),
-        ("main speed qp", cfg(Profile::Main, Preset::Speed, RateControl::Qp(30)), 0x6dae_85ee_6ec3_7bf7),
-        ("baseline balanced cbr", cfg(Profile::Baseline, Preset::Balanced, RateControl::Cbr { kbps: 600 }), 0xb447_51a5_4bc3_e384),
+        ("high balanced crf", cfg(Profile::High, Preset::Balanced, RateControl::Crf(23.0)), 0x64df_efc1_4107_8e02u64),
+        ("high quality vbr", cfg(Profile::High, Preset::Quality, RateControl::Vbr { target_kbps: 800, max_kbps: 1200 }), 0xb954_19cc_c8d5_2387),
+        ("main speed qp", cfg(Profile::Main, Preset::Speed, RateControl::Qp(30)), 0x0a84_0b6f_fdbf_c269),
+        ("baseline balanced cbr", cfg(Profile::Baseline, Preset::Balanced, RateControl::Cbr { kbps: 600 }), 0xfee9_37a5_5417_f84f),
     ];
     let got: Vec<u64> = cases.iter().map(|(_, c, _)| slices_hash(c.clone(), 20)).collect();
     for ((name, _, _), got) in cases.iter().zip(&got) {
@@ -72,15 +84,25 @@ fn coded_slices_are_pinned() {
 
 /// FilmCraft's configuration (its writer name, the 16x16 search without the extra starts). The High cases no longer give
 /// FilmCraft's own values (0x6223db8241eb7da1, 0x721d6e683f965bf1): rate-distortion optimised quantisation and intra
-/// size decisions changed them, and the macroblock tree and B-frames kept as references the Balanced and Quality ones
-/// again.
+/// size decisions changed them, and the macroblock tree, B-frames kept as references, inter blocks no longer decimated
+/// after rate-distortion optimised quantisation and B_Skip accepted at once only for all but exact direct predictions
+/// the Balanced and Quality ones again, B_8x8 macroblocks the Quality one again, and the default adaptive quantisation
+/// strength going from 0.6 to 0.15 all but the Speed one, and rate-distortion decisions weighing bits at 0.7 of the
+/// lambda and the inter transform size chosen by rate-distortion cost the High ones again, and P partitions chosen by
+/// rate-distortion cost the Quality one again, and one-pass rate control spending ahead what the frames in its
+/// lookahead are expected to leave unspent the VBR and CBR ones again, and B_Skip chosen by rate-distortion cost the
+/// High ones again, and implicit weighted bi-prediction all but the Baseline one: the Main Speed one, FilmCraft's own
+/// value until then, too; and the joint refinement of bi-predictions' vectors the High ones again, and the intra
+/// candidate analysed in every P macroblock the Balanced ones again, and one-pass I frames given their quantiser by what
+/// the P frame after them costs to predict the VBR and CBR ones again, and the macroblock tree's offsets going down to
+/// -9 the Balanced and Quality ones again.
 #[test]
 fn filmcraft_writer_keeps_shared_search_decisions_pinned() {
     let cases = [
-        ("high balanced crf", cfg(Profile::High, Preset::Balanced, RateControl::Crf(23.0)), 0x7978_ca26_d8c2_37bdu64),
-        ("high quality vbr", cfg(Profile::High, Preset::Quality, RateControl::Vbr { target_kbps: 800, max_kbps: 1200 }), 0xdc3c_dbd6_c65b_abf7),
-        ("main speed qp", cfg(Profile::Main, Preset::Speed, RateControl::Qp(30)), 0x7772_91d5_4c75_c320),
-        ("baseline balanced cbr", cfg(Profile::Baseline, Preset::Balanced, RateControl::Cbr { kbps: 600 }), 0xd28f_9b62_d405_dc59),
+        ("high balanced crf", cfg(Profile::High, Preset::Balanced, RateControl::Crf(23.0)), 0x76f1_7cb7_e0a5_fdcau64),
+        ("high quality vbr", cfg(Profile::High, Preset::Quality, RateControl::Vbr { target_kbps: 800, max_kbps: 1200 }), 0x37e6_7768_37b6_968d),
+        ("main speed qp", cfg(Profile::Main, Preset::Speed, RateControl::Qp(30)), 0x448c_5394_ac93_62d0),
+        ("baseline balanced cbr", cfg(Profile::Baseline, Preset::Balanced, RateControl::Cbr { kbps: 600 }), 0x6038_1ff5_982a_600b),
     ];
     let got: Vec<u64> = cases
         .iter()

@@ -7,7 +7,7 @@ use crate::h264::encode::dsp::{sa8d8, sad, sad8, sad16, satd, ssd};
 use crate::h264::encode::intra::{Edge4, Edge8, filter8, mode_available, pred_chroma, pred4x4, pred8x8, pred16x16};
 use crate::h264::encode::mbinfo::{MbInfo, MbKind, Mv, Part};
 use crate::h264::encode::nal::{SliceHeader, SliceType, nal};
-use crate::h264::encode::picture::{CHROMA_PAD, Frame, LUMA_PAD, RefPic, avg_into};
+use crate::h264::encode::picture::{CHROMA_PAD, Frame, LUMA_PAD, RefPic};
 use crate::h264::encode::pixel::{Depth, Pixel, QP_PRIME_MAX};
 use crate::h264::encode::syntax::{MbCode, NbCtx};
 use crate::h264::encode::tables::{BLK4_XY, NUM_CTX, RASTER_TO_BLK4, chroma_qp_prime};
@@ -37,6 +37,8 @@ pub struct EncParams {
     pub i4x4: bool,
     pub i8x8: bool,
     pub partitions: bool,
+    /// B_8x8 macroblocks (with partitions): each 8x8 sub-macroblock from list 0, list 1, both or direct.
+    pub b8x8: bool,
     pub me_range: i32,
     /// 0 = full-pel, 1 = half-pel, 2 = quarter-pel refinement.
     pub subpel: u8,
@@ -47,11 +49,22 @@ pub struct EncParams {
     /// slices, the best kept by rate-distortion cost.
     pub rdoq: bool,
     pub chroma_qp_offset: i32,
+    /// Zero the inter blocks (luma 8x8 quadrants, chroma AC) whose levels are a few scattered ones. Only with deadzone
+    /// quantisation: the rate-distortion optimised quantiser already drops what does not pay for its bits, and zeroing
+    /// what it kept on top lost texture that VMAF counts.
     pub decimate: bool,
     /// Adaptive 4x4/8x8 transform decision for inter macroblocks.
     pub adaptive_t8: bool,
+    /// With the adaptive decision, the inter macroblock kept is coded with both transform sizes and the one of lower
+    /// rate-distortion cost taken.
+    pub rd_t8: bool,
+    /// A B macroblock whose direct prediction leaves a residual is still coded B_Skip (no residual) when that costs
+    /// less by rate-distortion cost than the macroblock chosen (see `or_b_skip`).
+    pub b_skip_rd: bool,
     /// Always try intra in P/B frames (otherwise only when inter looks poor).
     pub always_intra: bool,
+    /// Always try intra in P frames.
+    pub p_intra: bool,
     /// Maximum CAVLC level magnitude (Baseline).
     pub cavlc_clamp: bool,
     /// Whether the 16x16 motion search tries skip, zero and co-located starts.
@@ -62,6 +75,9 @@ pub struct EncParams {
     /// Coefficient scans (frame zig-zag or field scan, 8.5.6): scan index -> raster index.
     pub scan4: &'static [usize; 16],
     pub scan8: &'static [usize; 64],
+    /// Quarter-sample steps per list of the joint refinement of a 16x16 bi-prediction's two vectors (0: none; see
+    /// `refine_bi`).
+    pub bi_refine: u8,
 }
 
 /// Per-frame shared encoding state.
@@ -84,6 +100,31 @@ pub struct FrameEnc<'a, P> {
     pub nal_type: u8,
     pub cabac_table: &'a [(i8, i8); NUM_CTX],
     pub lam: &'a Lambdas,
+    /// The weights (w0, w1) of a bi-predicted block per list 0 and list 1 reference index (see [`implicit_weights`]).
+    pub bipred: [[(i32, i32); MAX_REFS]; MAX_REFS],
+}
+
+/// The implicit bi-prediction weights (8.4.2.3.1, weighted_bipred_idc 2) of a picture of order count `poc` per pair of
+/// references of its lists: the reference nearer in picture order weighs more, by the distances' ratio as temporal
+/// direct scales vectors; (32, 32), the plain average, when both are equally far, the ratio is out of range or the
+/// references share an order count. Long-term references, which take (32, 32) too, are never used.
+pub fn implicit_weights<P>(l0: &[&RefPic<P>], l1: &[&RefPic<P>], poc: i32) -> [[(i32, i32); MAX_REFS]; MAX_REFS] {
+    let mut w = [[(32, 32); MAX_REFS]; MAX_REFS];
+    for (row, r0) in w.iter_mut().zip(l0) {
+        for (e, r1) in row.iter_mut().zip(l1) {
+            let tb = poc.saturating_sub(r0.poc).clamp(-128, 127);
+            let td = r1.poc.saturating_sub(r0.poc).clamp(-128, 127);
+            if td == 0 {
+                continue;
+            }
+            let tx = (16384 + (td / 2).abs()) / td;
+            let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
+            if (-64..=128).contains(&(dsf >> 2)) {
+                *e = (64 - (dsf >> 2), dsf >> 2);
+            }
+        }
+    }
+    w
 }
 
 /// Lambda tables indexed by QP'. At higher bit depths QP' = QP + 6 * (BitDepth - 8), so the same QP gets

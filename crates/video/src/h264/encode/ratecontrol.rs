@@ -22,6 +22,25 @@ fn type_idx(t: SliceType) -> usize {
 /// Relative qscale factor per frame type index (I frames finer, B frames coarser).
 const TYPE_FACTOR: [f64; 3] = [1.0 / 1.4, 1.0, 1.3];
 
+/// What the lookahead found a frame costs, as rate control plans the frame and learns from its size by it.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameCosts {
+    /// Coded intra.
+    pub intra: f64,
+    /// Predicted from the frames it is predicted from (an I frame's against the frame before it).
+    pub inter: f64,
+    /// An I frame's content cost, when the lookahead found it (see [`RateControl::curve_and_term`]).
+    pub content: Option<f64>,
+}
+
+impl FrameCosts {
+    /// The complexity the rate model follows for a frame of type `t`: the intra one for an I frame, the inter one
+    /// otherwise.
+    pub fn of(&self, t: SliceType) -> f64 {
+        if t == SliceType::I { self.intra } else { self.inter }
+    }
+}
+
 /// The qscale of each frame type relative to a P frame's: [`TYPE_FACTOR`], or with the macroblock tree, which lowers
 /// the quantiser of each block by how much later frames take from it, one quantiser for all (the tree codes the
 /// reference frames finer, by as much as their content is taken over). On natural 1080p footage at 8 and 25 Mbit/s,
@@ -61,7 +80,19 @@ const ABR_B_FACTOR: f64 = 1.1;
 
 /// A B-frame whose inter complexity is below this share of its intra complexity nearly repeats one of its references.
 const NEAR_REPEAT: f64 = 0.1;
+
 const FIRST_PASS_STEP: f64 = 2.0;
+
+/// How many times what the frames in the lookahead are expected to leave unspent one-pass rate control spends ahead of
+/// them (see [`RateControl::set_lookahead`]). On 1080p (busy, then calm) at 8 Mbit/s, 1 measured 0.26 dB and 0.6 VMAF
+/// more than none, 2 a further 0.13 dB, but at 25 Mbit/s 0.35 VMAF less than none (1: 0.12 less), and with pictures
+/// shown twice 0.1 dB less: the calm frames at the end of a clip pay back what was spent ahead of them.
+const LOOKAHEAD_CREDIT: f64 = 1.0;
+
+/// The term a frame's size follows at a given rate factor: its complexity to the power [`QCOMP`].
+pub fn rate_term(cplx: f64) -> f64 {
+    cplx.max(1.0).powf(QCOMP)
+}
 
 /// The rate model's coefficients (bits ≈ coef · cplx / qscale) per frame type before a frame of the type is coded,
 /// and the proportions kept between them while a type is unobserved. Measured on natural 1080p footage and
@@ -227,11 +258,14 @@ pub struct TwoPass {
     inflight: std::collections::VecDeque<(usize, f64)>,
 }
 
-/// How much each coded frame's weight in the size fit decays per frame (a memory of about two seconds at 24 fps), and
-/// the weights, in mean frames, of the prior a = 0 and alpha = 1.
-const FIT_DECAY: f64 = 0.98;
-const PRIOR_A: f64 = 1.0;
-const PRIOR_ALPHA: f64 = 0.5;
+/// How much each coded frame's weight in the size fit decays per frame (a memory of about ten frames), and the weights,
+/// in mean frames, of the prior a = 0 and alpha = 1 (scaled with the memory: the same share of it as with fifty
+/// frames). With a memory of two seconds (0.98), the fit learnt from a busy scene kept pricing the calm, finely detailed
+/// scene after it, which costs several times more for each step of the quantiser below its first-pass one, at half of
+/// what it took for a second and more.
+const FIT_DECAY: f64 = 0.9;
+const PRIOR_A: f64 = 0.2;
+const PRIOR_ALPHA: f64 = 0.1;
 
 impl TwoPass {
     /// The fitted size model (a, alpha).
@@ -332,6 +366,13 @@ pub struct RateControl {
     bref_peq: Option<f64>,
     /// The qscale of each frame type relative to a P frame's.
     tf: TypeFactors,
+    /// 1-pass ABR: how many frames' budgets may be spent ahead of an even spread for what the frames in the lookahead
+    /// are expected to leave unspent (negative: to take beyond their budgets); see [`Self::set_lookahead`].
+    credit: f64,
+    /// 1-pass ABR: the summed terms and count of the frames before the lookahead, as given for the last two frames
+    /// planned (the later last), and those of the frames before the one the rate model started over with.
+    past: [(f64, f64); 2],
+    past_from: (f64, f64),
 }
 
 impl RateControl {
@@ -378,6 +419,9 @@ impl RateControl {
             refs_n: 0,
             bref_peq: None,
             tf,
+            credit: 0.0,
+            past: [(0.0, 0.0); 2],
+            past_from: (0.0, 0.0),
         }
     }
 
@@ -460,6 +504,25 @@ impl RateControl {
         RcKind::TwoPass(Box::new(TwoPass { kbps, plan, bits1, q1, mean_bits1, suffix, fit: [0.0; 5], inflight: std::collections::VecDeque::new() }))
     }
 
+    /// The complexity a one-pass frame's quantiser follows at a rate factor, to the power `1 - QCOMP` (its curve), and the
+    /// rate-model term its size follows there, its complexity `cplx` over that curve (`cplx^QCOMP`, [`rate_term`], when
+    /// the curve follows `cplx`).
+    ///
+    /// An I frame's curve follows `content`, when the lookahead found it: what the I frame's content costs coded as the
+    /// P frame after it codes it, predicted from the I frame. By its intra complexity, many times its content's cost as
+    /// the P frames of its GOP code it, an I frame was coded 1.5 to 6.5 QP coarser than those P frames (most in still
+    /// pictures, which every frame of the GOP takes over from it), and the P frames after it spent their bits making up
+    /// for it. A first pass keeps its segments' quantisers.
+    fn curve_and_term(&self, t: SliceType, cplx: f64, content: Option<f64>) -> (f64, f64) {
+        match content {
+            Some(c) if t == SliceType::I && !self.first_pass => {
+                let curve = c.max(1.0).powf(1.0 - QCOMP);
+                (curve, cplx / curve)
+            }
+            _ => (cplx.powf(1.0 - QCOMP), cplx.powf(QCOMP)),
+        }
+    }
+
     /// 1-pass ABR: forget what the frames coded so far taught the rate model, and let the next frame set the virtual
     /// history as the first one did. After an opening that is all but empty (black, a plain card) they say nothing
     /// about the picture that follows: their sizes are headers and skipped macroblocks, so the model took that
@@ -473,17 +536,21 @@ impl RateControl {
         self.sum_s = 0.0;
         self.prior = None;
         self.model_from = self.planned;
+        self.past_from = self.past[0];
+        self.credit = 0.0;
     }
 
-    /// Choose the frame QP (fractional) for frame `index` (coding order) of `t` with lookahead complexities `intra` and
-    /// `inter` (against the frames it is predicted from; an I frame's against the frame before it). The rate model
-    /// follows the intra one for an I frame and the inter one otherwise; a first-pass segment's quantiser the inter one.
-    /// `boost` is how many times its size at the frame quantiser the macroblock quantiser offsets make the frame, and
-    /// `bref` says a B-frame is a reference.
-    pub fn frame_qp(&mut self, t: SliceType, bref: bool, intra: f64, inter: f64, index_in_coding_order: usize, boost: f64) -> f64 {
+    /// Choose the frame QP (fractional) for frame `index` (coding order) of `t` with lookahead `costs`. The rate model
+    /// follows the intra complexity for an I frame and the inter one otherwise ([`FrameCosts::of`]); a first-pass
+    /// segment's quantiser the inter one, and a one-pass I frame's quantiser its content cost (see
+    /// [`Self::curve_and_term`]). `boost` is how many times its size at the frame quantiser the macroblock quantiser
+    /// offsets make the frame, and `bref` says a B-frame is a reference.
+    pub fn frame_qp(&mut self, t: SliceType, bref: bool, costs: FrameCosts, index_in_coding_order: usize, boost: f64) -> f64 {
         let boost = if boost.is_finite() && boost > 0.0 { boost } else { 1.0 };
         let ti = model_idx(t, bref);
-        let cplx = if t == SliceType::I { intra } else { inter }.max(1.0);
+        let (intra, inter) = (costs.intra, costs.inter);
+        let cplx = costs.of(t).max(1.0);
+        let (curve, term) = self.curve_and_term(t, cplx, costs.content);
         if self.prior.is_some_and(|(_, c0)| cplx > START_OVER_RATIO * c0) {
             self.start_over();
         }
@@ -505,7 +572,7 @@ impl RateControl {
             RcKind::Abr { kbps } => {
                 let bpf = *kbps as f64 * 1000.0 / self.fps;
                 // rate factor so that past frames at this rf would have hit the target
-                let s_here = boost * self.coef[ti] * cplx.powf(QCOMP) / self.tf.of(t);
+                let s_here = boost * self.coef[ti] * term / self.tf.of(t);
                 // Virtual history of one second of inter frames so the first I frame gets a realistic share of the
                 // budget instead of a single frame's worth. A virtual frame costs what the P and B frames cost on
                 // average, mixed as the GOP structure codes them: the frames of each type coded so far, or before the
@@ -535,11 +602,13 @@ impl RateControl {
                 // budgets and the inter frames after it pay that back over its GOP (at most a second), and a P frame
                 // takes more than the B-frames coded after it. Against an even spread, the I frame's share read as
                 // overspending and starved the frames right after it, and the P frame's did the same to its B-frames.
-                let expected = bpf * (self.frames as f64 + self.lead(t));
+                // A first pass codes segments at one quantiser and measures what the content costs: it takes no credit.
+                let credit = if self.first_pass { 0.0 } else { self.credit };
+                let expected = bpf * (self.frames as f64 + self.lead(t) + credit);
                 let overflow = (1.0 + (self.total_bits - expected) / abr_buffer).clamp(0.5, 2.0);
                 rf *= overflow;
                 if !self.first_pass {
-                    let qp = qscale2qp(rf * cplx.powf(1.0 - QCOMP) * self.tf.of(t) * if t == SliceType::B { ABR_B_FACTOR } else { 1.0 });
+                    let qp = qscale2qp(rf * curve * self.tf.of(t) * if t == SliceType::B { ABR_B_FACTOR } else { 1.0 });
                     // A B-frame that nearly repeats a reference costs next to nothing coded no finer than its references,
                     // but by its complexity was coded up to 13 QP finer, at many times its share of bits correcting
                     // them: it is held to the QP of the coarsest of the references it may repeat (the two around it,
@@ -579,7 +648,10 @@ impl RateControl {
                 let budget = (target_total - self.total_bits - inflight).max(0.05 * remaining.max(1.0));
                 // A tenth of a second of bits (at least a frame's) on both sides keeps the last frames from taking
                 // whatever the stream is under or over its budget, coded far finer or coarser than the rest.
-                let pad = bpf * (self.fps * 0.1).max(1.0);
+                // No more than half of what the frames still to code are expected to take, though: a constant pad
+                // took over from the budget as the stream ran out and let its last frames spend what was not left
+                // (on a clip that turns calm, 1.6% over its target).
+                let pad = (bpf * (self.fps * 0.1).max(1.0)).min(0.5 * remaining);
                 let f = ((remaining + pad) / (budget + pad)).powf(1.0 / alpha).clamp(0.25, 4.0);
                 let q = tp.plan.get(i).map_or(1.0, |p| p * f);
                 qscale2qp(q)
@@ -609,11 +681,34 @@ impl RateControl {
         qp
     }
 
+    /// Before a one-pass frame is planned: the summed [`rate_term`]s and the count of the frames before the lookahead
+    /// (`past`: coded or being coded) and of the frames in it (`ahead`), each by its complexity against the frame shown
+    /// before it.
+    ///
+    /// At the rate factor the frames so far were coded at, a frame's size follows its term, so the frames in the
+    /// lookahead are expected to leave unspent `1 - ahead mean / past mean` of their budgets. [`LOOKAHEAD_CREDIT`] times
+    /// that is spent ahead of them (or, when they are busier, kept back for them): a clip that turns from busy to
+    /// calm codes the end of its busy part finer, instead of the calm part, where the bits buy less, at a quantiser
+    /// far below. After the model started over, only the frames since count as those so far: measured against a black
+    /// opening, every picture ahead looked busier, and the first seconds after it were coded far too coarsely to keep
+    /// bits for them.
+    pub fn set_lookahead(&mut self, past: (f64, f64), ahead: (f64, f64)) {
+        self.past = [self.past[1], past];
+        let past = (past.0 - self.past_from.0, past.1 - self.past_from.1);
+        let min_past = (self.fps * 0.5).max(4.0);
+        self.credit = if ahead.1 >= 1.0 && past.1 >= min_past && past.0 > 0.0 && ahead.0 > 0.0 {
+            let ratio = (ahead.0 / ahead.1) / (past.0 / past.1);
+            LOOKAHEAD_CREDIT * ahead.1 * (1.0 - ratio).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Re-estimate the rate model from a coded frame; the arguments are those of [`Self::update`].
-    fn learn(&mut self, t: SliceType, bref: bool, qp: f64, cplx: f64, bits: u64, boost: f64) {
+    fn learn(&mut self, t: SliceType, bref: bool, qp: f64, costs: FrameCosts, bits: u64, boost: f64) {
         let boost = if boost.is_finite() && boost > 0.0 { boost } else { 1.0 };
         let ti = model_idx(t, bref);
-        let cplx = cplx.max(1.0);
+        let cplx = costs.of(t).max(1.0);
         // 1-pass ABR: what the model expected a frame of this type to cost before this one was measured
         let c0 = self.prior.map_or(cplx, |p| p.1);
         let guess = self.type_term(ti, c0);
@@ -633,7 +728,7 @@ impl RateControl {
                 }
             }
         }
-        let s_frame = boost * self.coef[ti] * cplx.powf(QCOMP) / self.tf.of(t);
+        let s_frame = boost * self.coef[ti] * self.curve_and_term(t, cplx, costs.content).1 / self.tf.of(t);
         self.sum_s += s_frame;
         if let RcKind::Abr { kbps } = self.kind {
             // what this frame took beyond one frame's budget, in budgets
@@ -664,8 +759,8 @@ impl RateControl {
         }
     }
 
-    /// Update after coding a frame with actual `bits`; `boost` as in [`Self::frame_qp`].
-    pub fn update(&mut self, t: SliceType, bref: bool, qp: f64, cplx: f64, bits: u64, boost: f64) {
+    /// Update after coding a frame with actual `bits`; `costs` and `boost` as in [`Self::frame_qp`].
+    pub fn update(&mut self, t: SliceType, bref: bool, qp: f64, costs: FrameCosts, bits: u64, boost: f64) {
         if t != SliceType::B {
             self.ref_peq = [self.ref_peq[1], qp - self.tf.offset(t)];
             self.refs_n = self.refs_n.saturating_add(1);
@@ -675,7 +770,7 @@ impl RateControl {
         }
         // not from a frame planned before the one the model started over with
         if self.frames >= self.model_from {
-            self.learn(t, bref, qp, cplx, bits, boost);
+            self.learn(t, bref, qp, costs, bits, boost);
         }
         self.gop_inter = if t == SliceType::I { 0.0 } else { self.gop_inter + 1.0 };
         self.total_bits += bits as f64;
@@ -701,6 +796,143 @@ impl RateControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lookahead costs without an I frame's content cost.
+    fn costs(intra: f64, inter: f64) -> FrameCosts {
+        FrameCosts { intra, inter, content: None }
+    }
+
+    /// A second pass over `n` frames of a busy scene and then `n` of a calm one whose sizes follow the quantiser as
+    /// `size ∝ qscale^-alpha`, alpha 1 and 2.5 (fine still detail), from first-pass statistics at one quantiser: the
+    /// bits it spends against its budget.
+    fn second_pass_spend(n: usize) -> f64 {
+        let fps = 24.0;
+        let kind = |i: usize| match i % 24 {
+            0 => SliceType::I,
+            k if k % 3 == 0 => SliceType::P,
+            _ => SliceType::B,
+        };
+        let q1 = qp2qscale(34.0);
+        let bits1 = |i: usize| -> f64 {
+            let busy = i < n;
+            match kind(i) {
+                SliceType::I => 900_000.0,
+                SliceType::P if busy => 500_000.0,
+                SliceType::P => 150_000.0,
+                _ if busy => 150_000.0,
+                _ => 20_000.0,
+            }
+        };
+        let frames: Vec<FrameStat> =
+            (0..2 * n).map(|i| FrameStat { slice_type: kind(i), qscale: q1, bits: bits1(i) as u64, cplx: bits1(i) * q1 / 1000.0 }).collect();
+        let first: f64 = (0..2 * n).map(bits1).sum();
+        // aim at a third more than the first pass took: the calm scene comes out finer than in the first pass
+        let kbps = (first * 4.0 / 3.0 * fps / (2 * n) as f64 / 1000.0) as u32;
+        let stats = PassStats { fps, frames };
+        let kind_rc = RateControl::plan_two_pass(&stats, kbps, TypeFactors::new(true));
+        let mut rc = RateControl::new(kind_rc, fps, None, None, 24, 2, TypeFactors::new(true));
+        for i in 0..2 * n {
+            let qp = rc.frame_qp(kind(i), false, costs(1.0, 1.0), i, 1.0);
+            let alpha = if i < n { 1.0 } else { 2.5 };
+            let bits = bits1(i) * (q1 / qp2qscale(qp)).powf(alpha);
+            rc.update(kind(i), false, qp, costs(1.0, 1.0), bits as u64, 1.0);
+        }
+        rc.total_bits / (f64::from(kbps) * 1000.0 * (2 * n) as f64 / fps)
+    }
+
+    /// A second pass lands on its target when a scene after the first costs more for each step of the quantiser than
+    /// the scenes before taught its size model: the model learns the new scene's sizes within a few frames, and the
+    /// last frames do not spend what is not left.
+    #[test]
+    fn second_pass_lands_on_target_when_a_calm_scene_follows_a_busy_one() {
+        for n in [48, 72] {
+            let spend = second_pass_spend(n);
+            assert!((spend - 1.0).abs() < 0.01, "{n} + {n} frames: {spend:.4} of the budget");
+        }
+    }
+
+    /// A one-pass VBR after a second of like I, P and B frames coded at their budgets, with like frames in its lookahead.
+    fn one_pass_after_a_second() -> RateControl {
+        let fps = 24.0;
+        let mut rc = RateControl::new(RcKind::Abr { kbps: 8_000 }, fps, Some(11_000), Some(22_000), 24, 2, TypeFactors::new(true));
+        let budget = 8_000_000.0 / fps;
+        let past_term = rate_term(1e6);
+        for n in 0..24usize {
+            let t = match n % 3 {
+                _ if n == 0 => SliceType::I,
+                1 => SliceType::P,
+                _ => SliceType::B,
+            };
+            rc.set_lookahead((past_term * n as f64, n as f64), (past_term * 24.0, 24.0));
+            let qp = rc.frame_qp(t, false, costs(2e6, 1e6), n, 1.0);
+            let bits = match t {
+                SliceType::I => 4.0 * budget,
+                SliceType::P => 1.5 * budget,
+                SliceType::B => 0.6 * budget,
+            };
+            rc.update(t, false, qp, costs(1e6, 1e6), bits as u64, 1.0);
+        }
+        rc.set_lookahead((past_term * 24.0, 24.0), (past_term * 24.0, 24.0));
+        rc
+    }
+
+    /// The QP a one-pass VBR plans for a P frame after a second of like I, P and B frames coded at their budgets, with
+    /// the lookahead's frames `ahead` times as complex (against the frame before them) as those.
+    fn p_qp_with_lookahead(ahead: f64) -> f64 {
+        let mut rc = one_pass_after_a_second();
+        let past_term = rate_term(1e6);
+        rc.set_lookahead((past_term * 24.0, 24.0), (rate_term(1e6 * ahead) * 24.0, 24.0));
+        rc.frame_qp(SliceType::P, false, costs(2e6, 1e6), 24, 1.0)
+    }
+
+    /// One pass plans an I frame by its content cost when the lookahead found it: an I frame whose content the P frame
+    /// after it codes for an eighth of the I frame's intra cost (a still picture the GOP takes over) is coded finer than
+    /// by its intra cost, and one whose content costs as much as its intra cost as by its intra cost.
+    #[test]
+    fn one_pass_plans_an_i_frame_by_what_the_p_frame_after_it_costs() {
+        let i_qp = |content| one_pass_after_a_second().frame_qp(SliceType::I, false, FrameCosts { intra: 8e6, inter: 1e6, content }, 24, 1.0);
+        let (by_intra, still, busy) = (i_qp(None), i_qp(Some(1e6)), i_qp(Some(8e6)));
+        assert!(still < by_intra - 2.0, "QP {still:.2} by a still picture's content cost, {by_intra:.2} by the intra cost");
+        assert!((busy - by_intra).abs() < 1e-9, "QP {busy:.2} by a content cost as high as the intra cost, {by_intra:.2} by the intra cost");
+    }
+
+    /// After a second of black, the pictures ahead are not busier than the one being planned because the black was empty:
+    /// no bits are kept back for them, and the first seconds of the picture are coded as without the lookahead.
+    #[test]
+    fn one_pass_keeps_nothing_back_for_like_frames_after_black() {
+        let (black, picture) = (costs(1_000.0, 500.0), costs(8e6, 1e6));
+        let qps = |lookahead: bool| {
+            let mut rc = RateControl::new(RcKind::Abr { kbps: 8_000 }, 24.0, None, None, 250, 2, TypeFactors::new(true));
+            let mut seen = (0.0, 0.0);
+            (0..72usize)
+                .map(|n| {
+                    let (t, c) = match n {
+                        0 | 24 => (SliceType::I, if n == 0 { black } else { picture }),
+                        _ => (if n % 3 == 1 { SliceType::P } else { SliceType::B }, if n < 24 { black } else { picture }),
+                    };
+                    seen = (seen.0 + rate_term(c.inter), seen.1 + 1.0);
+                    // two seconds of the picture ahead
+                    let ahead = if lookahead { (rate_term(picture.inter) * 48.0, 48.0) } else { (0.0, 0.0) };
+                    rc.set_lookahead(seen, ahead);
+                    let qp = rc.frame_qp(t, false, c, n, 1.0);
+                    rc.update(t, false, qp, c, (0.5 * c.of(t) / qp2qscale(qp)) as u64, 1.0);
+                    qp
+                })
+                .skip(24)
+                .collect::<Vec<f64>>()
+        };
+        let (with, without) = (qps(true), qps(false));
+        let apart = with.iter().zip(&without).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(apart < 0.1, "up to {apart:.2} QP from the plan without a lookahead: {with:.1?} and {without:.1?}");
+    }
+
+    /// One pass codes a frame finer when calmer frames are coming (the bits they leave are spent ahead of them) and
+    /// coarser when busier ones are, than when the frames ahead are like the frames before.
+    #[test]
+    fn one_pass_spends_ahead_of_calm_frames_and_saves_for_busy_ones() {
+        let (calm, like, busy) = (p_qp_with_lookahead(0.3), p_qp_with_lookahead(1.0), p_qp_with_lookahead(3.0));
+        assert!(calm < like - 0.5 && busy > like + 0.5, "QP {calm:.2} with calm frames ahead, {like:.2} with like ones, {busy:.2} with busy ones");
+    }
 
     #[test]
     fn two_pass_plan_caches_inclusive_suffixes() {
@@ -783,12 +1015,12 @@ mod tests {
         let cplx = |i: usize| stats.frames[i].bits as f64 * stats.frames[i].qscale / INITIAL_COEF[2];
         let qps = |vbv_kbits: Option<u32>, queued: bool| {
             let mut rc = RateControl::new(plan(), stats.fps, vbv_kbits.map(|_| 8_000), vbv_kbits, 24, 2, TypeFactors::new(true));
-            let first = rc.frame_qp(SliceType::B, false, 1.0, cplx(0), 0, 1.0);
+            let first = rc.frame_qp(SliceType::B, false, costs(1.0, cplx(0)), 0, 1.0);
             if !queued {
                 let bits = stats.frames[0].bits as f64 * stats.frames[0].qscale / qp2qscale(first);
-                rc.update(SliceType::B, false, first, cplx(0), bits as u64, 1.0);
+                rc.update(SliceType::B, false, first, costs(1.0, cplx(0)), bits as u64, 1.0);
             }
-            (first, rc.frame_qp(SliceType::B, false, 1.0, cplx(1), 1, 1.0))
+            (first, rc.frame_qp(SliceType::B, false, costs(1.0, cplx(1)), 1, 1.0))
         };
         let planned = qps(None, true);
         let (held, queued) = qps(Some(500), true);
@@ -810,8 +1042,8 @@ mod tests {
                     SliceType::P => (150_000.0, 0.8),
                     SliceType::B => (100_000.0, 0.1),
                 };
-                let qp = rc.frame_qp(t, false, cplx, cplx, 0, 1.0);
-                rc.update(t, false, qp, cplx, (coef * cplx / qp2qscale(qp)) as u64, 1.0);
+                let qp = rc.frame_qp(t, false, costs(cplx, cplx), 0, 1.0);
+                rc.update(t, false, qp, costs(cplx, cplx), (coef * cplx / qp2qscale(qp)) as u64, 1.0);
                 qp
             })
             .collect()
@@ -837,8 +1069,8 @@ mod tests {
         let mut rc = RateControl::new(RcKind::Abr { kbps: 1_000 }, 24.0, None, None, 250, 2, TypeFactors::new(false));
         let budget = 1_000_000.0 / 24.0;
         let mut code = |t, cplx, bits: f64| {
-            let qp = rc.frame_qp(t, false, cplx, cplx, 0, 1.0);
-            rc.update(t, false, qp, cplx, bits as u64, 1.0);
+            let qp = rc.frame_qp(t, false, costs(cplx, cplx), 0, 1.0);
+            rc.update(t, false, qp, costs(cplx, cplx), bits as u64, 1.0);
             rc.lead(P)
         };
         code(I, 400_000.0, budget);
@@ -854,20 +1086,24 @@ mod tests {
         use SliceType::{B, I, P};
         // Display order: black I, black B, detailed B, and a P that repeats the detailed picture, so that its own
         // complexity is low. Both B-frames are planned before either is coded, and the second starts the model over.
-        let (black, detailed) = (7_000.0, 100_000.0);
+        let (black, detailed) = (costs(7_000.0, 7_000.0), costs(100_000.0, 100_000.0));
         let mut rc = RateControl::new(RcKind::Abr { kbps: 1_000 }, 24.0, Some(1_000), Some(4_000), 250, 2, TypeFactors::new(false));
         for (t, bits) in [(I, 500), (P, 60_000)] {
-            let qp = rc.frame_qp(t, false, black, black, 0, 1.0);
+            let qp = rc.frame_qp(t, false, black, 0, 1.0);
             rc.update(t, false, qp, black, bits, 1.0);
         }
         let vbv_fill = rc.vbv_fill;
-        let qps = [black, detailed].map(|cplx| rc.frame_qp(B, false, cplx, cplx, 0, 1.0));
+        let qps = [black, detailed].map(|c| rc.frame_qp(B, false, c, 0, 1.0));
         assert_eq!(rc.coef, INITIAL_COEF, "the detailed B-frame starts the model over");
         rc.update(B, false, qps[0], black, 200, 1.0);
         assert_eq!((rc.coef, rc.coef_n, rc.type_n, rc.sum_s), (INITIAL_COEF, [0; 4], [0; 4], 0.0), "the black one teaches it nothing");
         rc.update(B, false, qps[1], detailed, 30_000, 1.0);
         assert_eq!((rc.coef_n, rc.type_n), ([0, 0, 1, 0], [0, 0, 1, 0]));
-        assert!((rc.coef[2] * detailed / qp2qscale(qps[1]) - 30_000.0).abs() < 1e-6, "the detailed one is its first measurement: {}", rc.coef[2]);
+        assert!(
+            (rc.coef[2] * detailed.inter / qp2qscale(qps[1]) - 30_000.0).abs() < 1e-6,
+            "the detailed one is its first measurement: {}",
+            rc.coef[2]
+        );
         // the bits of both still count
         assert_eq!((rc.frames, rc.total_bits), (4, 90_700.0));
         assert!((rc.vbv_fill - (vbv_fill - 30_200.0 + 2.0 * 1_000_000.0 / 24.0)).abs() < 1e-6);

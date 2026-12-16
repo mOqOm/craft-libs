@@ -181,7 +181,11 @@ pub struct EncoderConfig {
     pub threads: usize,
     pub pass: Pass,
     pub format: PacketFormat,
-    /// Variance adaptive quantisation strength (0 = off).
+    /// Variance adaptive quantisation strength (0 = off): a macroblock's QP is raised by this times log2 of how much
+    /// busier than the picture's average it is, and lowered as much for flatter ones. 0.15 by default: on 1080p and
+    /// 720p footage at 8 and 25 Mbit/s, VMAF and PSNR rose as the strength went down from 0.6 (0.3 to 0.5 VMAF and
+    /// up to 0.3 dB at 0.15, a little more at 0) while SSIM fell (0.004 at 0.15, 0.006 at 0), as flat areas are coded
+    /// coarser; a little strength keeps some of their share.
     pub aq_strength: f32,
     /// Sample aspect ratio (1:1 by default).
     pub sar: (u16, u16),
@@ -242,7 +246,7 @@ impl EncoderConfig {
             threads: 0,
             pass: Pass::Single,
             format: PacketFormat::AnnexB,
-            aq_strength: 0.6,
+            aq_strength: 0.15,
             sar: (1, 1),
             scenecut: true,
             slices: 0,
@@ -541,6 +545,8 @@ struct Core<P> {
     qt: QuantTables,
     cost_tab: CostTable,
     lam: Lambdas,
+    /// The PPS (its weighted_bipred_idc 2: see [`slice::implicit_weights`]).
+    pps: Pps,
     cabac_i: Box<[(i8, i8); NUM_CTX]>,
     cabac_pb: Box<[(i8, i8); NUM_CTX]>,
     rc: ratecontrol::RateControl,
@@ -557,6 +563,10 @@ struct Core<P> {
     /// last reference frame planned (display number and low-resolution picture), and the display number of the last
     /// frame decided to be an IDR.
     la_open: usize,
+    /// The summed [`ratecontrol::rate_term`]s of the complexities against the frame before (`Complexity::inter`), and
+    /// the count, of every frame that entered the lookahead: one-pass rate control compares the frames in it with the
+    /// frames before them.
+    seen_terms: (f64, f64),
     la_last_ref: Option<RefOf>,
     decided_idr: u64,
     /// Strength of the macroblock tree's quantiser offsets (0 = off).
@@ -605,11 +615,12 @@ struct Core<P> {
 /// this times log2 of how much information, its own and taken over, a block carries over its own.
 const TREE_STRENGTH: f32 = 2.0;
 
-/// The lowest offset the macroblock tree gives a block. On natural 1080p footage the offsets stay above it; on a still,
-/// noisy picture whose blocks every later picture takes over, they reached -9, coding the noise of the reference
-/// frames at many times the size the second pass's size model expected, and two passes undershot their target by up
-/// to 6%.
-const TREE_MIN_OFFSET: f32 = -6.0;
+/// The lowest offset the macroblock tree gives a block. In still pictures, whose blocks every later picture of the GOP
+/// takes over, the offsets reach it: at -6 most blocks of the I and P frames of a near-still 1080p clip stopped there,
+/// and its reference frames were coded coarser than the pictures that take them over could use (0.5 VMAF less than at
+/// -9, in one pass and in two; -12 measured as -9). It was -6 because on a still, noisy picture two passes undershot
+/// their target by up to 6% at -9; the second pass's fitted size model lands them on it now.
+const TREE_MIN_OFFSET: f32 = -9.0;
 
 const LOG2_MAX_FRAME_NUM: u32 = 8;
 const LOG2_MAX_POC_LSB: u32 = 8;
@@ -689,6 +700,7 @@ impl<P: Pixel> Core<P> {
                 i4x4: true,
                 i8x8: false,
                 partitions: false,
+                b8x8: false,
                 me_range: 8,
                 subpel: 2,
                 subpel_rounds: 0,
@@ -697,13 +709,17 @@ impl<P: Pixel> Core<P> {
                 chroma_qp_offset: 0,
                 decimate: true,
                 adaptive_t8: false,
+                rd_t8: false,
+                b_skip_rd: false,
                 always_intra: false,
+                p_intra: false,
                 cavlc_clamp: !cabac,
                 extra_motion_search_starts,
                 depth,
                 field: false,
                 scan4: &ZIGZAG4,
                 scan8: &ZIGZAG8,
+                bi_refine: 0,
             },
             Preset::Balanced => EncParams {
                 mbw,
@@ -713,21 +729,26 @@ impl<P: Pixel> Core<P> {
                 i4x4: true,
                 i8x8: high,
                 partitions: true,
+                b8x8: false,
                 me_range: 16,
                 subpel: 2,
                 subpel_rounds: 1,
                 rd: false,
                 rdoq: cabac,
                 chroma_qp_offset: 0,
-                decimate: true,
+                decimate: !cabac,
                 adaptive_t8: high,
+                rd_t8: high,
+                b_skip_rd: true,
                 always_intra: false,
+                p_intra: true,
                 cavlc_clamp: !cabac,
                 extra_motion_search_starts,
                 depth,
                 field: false,
                 scan4: &ZIGZAG4,
                 scan8: &ZIGZAG8,
+                bi_refine: 1,
             },
             Preset::Quality => EncParams {
                 mbw,
@@ -737,21 +758,26 @@ impl<P: Pixel> Core<P> {
                 i4x4: true,
                 i8x8: high,
                 partitions: true,
+                b8x8: true,
                 me_range: 24,
                 subpel: 2,
                 subpel_rounds: 2,
                 rd: true,
                 rdoq: cabac,
                 chroma_qp_offset: 0,
-                decimate: true,
+                decimate: !cabac,
                 adaptive_t8: high,
+                rd_t8: high,
+                b_skip_rd: true,
                 always_intra: true,
+                p_intra: true,
                 cavlc_clamp: !cabac,
                 extra_motion_search_starts,
                 depth,
                 field: false,
                 scan4: &ZIGZAG4,
                 scan8: &ZIGZAG8,
+                bi_refine: 2,
             },
         };
         // The macroblock tree looks a GOP ahead (at most 48 frames, and about 64 million samples of pictures held),
@@ -809,7 +835,17 @@ impl<P: Pixel> Core<P> {
                 max_dec_frame_buffering: max_refs as u32,
             },
         };
-        let pps = Pps { cabac, pic_init_qp: 26, chroma_qp_offset: params.chroma_qp_offset, transform_8x8: params.t8x8, high };
+        let pps = Pps {
+            cabac,
+            pic_init_qp: 26,
+            chroma_qp_offset: params.chroma_qp_offset,
+            transform_8x8: params.t8x8,
+            high,
+            // On 1080p23.976 footage at 25 Mbit/s the weights measured 0.04 dB more luma PSNR (as much at 8); on
+            // interlaced footage coded as fields, whose nearer reference is often the field of the other parity,
+            // 0.01 to 0.04 dB less: field coding keeps the plain average.
+            implicit_bipred: cfg.bframes > 0 && cfg.interlaced.is_none(),
+        };
         let sps_nal = nal::nal(3, NAL_SPS, &sps.rbsp());
         let pps_nal = nal::nal(3, NAL_PPS, &pps.rbsp());
         #[cfg(feature = "threads")]
@@ -858,6 +894,7 @@ impl<P: Pixel> Core<P> {
             qt: QuantTables::new(),
             cost_tab: CostTable::new(),
             lam: Lambdas::new(),
+            pps,
             cabac_i: Box::new(tables::cabac_init_i()),
             cabac_pb: Box::new(tables::cabac_init_pb0()),
             rc,
@@ -868,6 +905,7 @@ impl<P: Pixel> Core<P> {
             lookahead: VecDeque::new(),
             la_depth,
             la_open: 0,
+            seen_terms: (0.0, 0.0),
             la_last_ref: None,
             decided_idr: 0,
             tree_strength,
@@ -944,6 +982,13 @@ impl<P: Pixel> Core<P> {
     /// Take the reconstructed pictures captured so far (coding order).
     pub fn take_recon(&mut self) -> Vec<ReconFrame> {
         self.recon.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Code bi-predicted blocks with the implicit weights (`on`) or the plain average, the PPS saying so.
+    #[cfg(test)]
+    fn set_implicit_bipred(&mut self, on: bool) {
+        self.pps.implicit_bipred = on;
+        self.pps_nal = nal::nal(3, NAL_PPS, &self.pps.rbsp());
     }
 
     /// First-pass statistics (only when configured with [`Pass::First`]).
@@ -1067,6 +1112,8 @@ impl<P: Pixel> Core<P> {
     /// [`Self::process`] codes by). With the macroblock tree on, the frames of a completed group are analysed for
     /// how their blocks are predicted.
     fn plan_ahead(&mut self, mut input: Input<P>) {
+        self.seen_terms.0 += ratecontrol::rate_term(input.cplx.inter as f64);
+        self.seen_terms.1 += 1.0;
         if input.idr {
             self.close_group();
             input.kind = Some(SliceType::I);
@@ -1533,12 +1580,15 @@ impl<P: Pixel> Core<P> {
         (st, l0, l1)
     }
 
-    /// The frame's quantiser from rate control: (QP as planned, QPY, complexity). A P frame's complexity is measured
-    /// against the reference frame before it and a B-frame's against the two around it, the frames they are predicted
-    /// from: against the frame shown just before, a frame that repeats it (a 29.97 or 23.976 picture sequence shown at
-    /// 59.94) looked free while its P frame costs what three frames of motion cost, and the rate model, taught a P frame
-    /// a hundred times dearer than it expected, coded the clip at a quarter of its bit rate.
-    fn frame_rate(&mut self, st: SliceType, input: &Input<P>, queued: usize) -> (f64, i32, f64) {
+    /// The frame's quantiser from rate control: (QP as planned, QPY, the costs it was planned by). A P frame's
+    /// complexity is measured against the reference frame before it and a B-frame's against the two around it, the
+    /// frames they are predicted from: against the frame shown just before, a frame that repeats it (a 29.97 or 23.976
+    /// picture sequence shown at 59.94) looked free while its P frame costs what three frames of motion cost, and the
+    /// rate model, taught a P frame a hundred times dearer than it expected, coded the clip at a quarter of its bit rate.
+    ///
+    /// An I frame's content cost (see [`ratecontrol::RateControl::frame_qp`]) is the cost of the blocks of the P frame
+    /// after it, predicted from it, as the macroblock tree's lookahead found them (`None` without the tree).
+    fn frame_rate(&mut self, st: SliceType, input: &Input<P>, queued: usize) -> (f64, i32, ratecontrol::FrameCosts) {
         let refs: Vec<&LowRes> = match st {
             SliceType::I => Vec::new(),
             SliceType::P => self.ref_lowres.last().map(|r| r.as_ref()).into_iter().collect(),
@@ -1550,14 +1600,22 @@ impl<P: Pixel> Core<P> {
             let cur = &input.lowres;
             self.pool.install(|| lookahead::complexity(cur, &refs)).inter
         };
-        let cplx = match st {
-            SliceType::I => input.cplx.intra,
-            _ => inter,
-        } as f64;
-        let qpf = self.rc.frame_qp(st, input.bref, input.cplx.intra as f64, inter as f64, self.coded_count as usize + queued, input.boost);
+        let content = match st {
+            SliceType::I => self
+                .lookahead
+                .iter()
+                .find(|i| i.kind == Some(SliceType::P) && i.tree_refs[0] == Some(input.display))
+                .and_then(|i| i.motion.as_ref())
+                .map(|m| m.cost.iter().map(|&c| f64::from(c)).sum::<f64>()),
+            _ => None,
+        };
+        let ahead = self.lookahead.iter().fold((0.0, 0.0), |(s, n), i| (s + ratecontrol::rate_term(i.cplx.inter as f64), n + 1.0));
+        self.rc.set_lookahead((self.seen_terms.0 - ahead.0, self.seen_terms.1 - ahead.1), ahead);
+        let costs = ratecontrol::FrameCosts { intra: input.cplx.intra as f64, inter: inter as f64, content };
+        let qpf = self.rc.frame_qp(st, input.bref, costs, self.coded_count as usize + queued, input.boost);
         // Rate control works in QPY; the slice encoders in QP' = QPY + QpBdOffset (0..=51 + offset).
         let qpy = qpf.round().clamp(f64::from(-self.depth.qp_offset), 51.0) as i32;
-        (qpf, qpy, cplx)
+        (qpf, qpy, costs)
     }
 
     /// Plan one picture of a frame: its slice header, quantisers and reconstruction buffers. `st` is the slice
@@ -1698,7 +1756,7 @@ impl<P: Pixel> Core<P> {
             (true, false) => (self.pick_refs(st, None, 4 * d).0, 4 * d),
             (false, _) => (self.pick_refs(st, None, 2 * d).0, 2 * d),
         };
-        let (qpf, qpy, cplx) = self.frame_rate(st, input, queued);
+        let (qpf, qpy, costs) = self.frame_rate(st, input, queued);
         let reference = st != SliceType::B || input.bref;
         if reference {
             self.ref_frames = self.ref_frames.wrapping_add(1);
@@ -1711,7 +1769,7 @@ impl<P: Pixel> Core<P> {
         } else if input.bref {
             self.bref_lowres = Some(Arc::clone(&input.lowres));
         }
-        FrameJob { pts: input.pts, st, idr, qpf, qpy, cplx, reference, pair: self.ref_frames, poc, fields, boost: input.boost }
+        FrameJob { pts: input.pts, st, idr, qpf, qpy, costs, reference, pair: self.ref_frames, poc, fields, boost: input.boost }
     }
 
     /// Give every reference frame the pictures the next frame refers to: the two fields of a frame coded as a
@@ -1885,22 +1943,32 @@ impl<P: Pixel> Core<P> {
             let this = self;
             let fencs: Vec<FrameEnc<P>> = jobs
                 .iter()
-                .map(|j| FrameEnc {
-                    p: this.params_of(j.parity),
-                    qt: &this.qt,
-                    cost_tab: &this.cost_tab,
-                    st: j.hdr.slice_type,
-                    src: &j.src,
-                    l0: j.l0.iter().filter_map(|&i| this.dpb.get(i)).collect(),
-                    l1: j.l1.iter().filter_map(|&i| this.dpb.get(i)).collect(),
-                    parity: j.parity,
-                    qp: j.qp,
-                    aq: &j.aq,
-                    hdr: j.hdr.clone(),
-                    nal_ref_idc: j.nal_ref_idc,
-                    nal_type: if j.idr { NAL_IDR } else { NAL_SLICE },
-                    cabac_table: if j.hdr.slice_type == SliceType::I { &this.cabac_i } else { &this.cabac_pb },
-                    lam: &this.lam,
+                .map(|j| {
+                    let l0: Vec<&RefPic<P>> = j.l0.iter().filter_map(|&i| this.dpb.get(i)).collect();
+                    let l1: Vec<&RefPic<P>> = j.l1.iter().filter_map(|&i| this.dpb.get(i)).collect();
+                    let bipred = if this.pps.implicit_bipred && j.hdr.slice_type == SliceType::B {
+                        slice::implicit_weights(&l0, &l1, j.poc)
+                    } else {
+                        [[(32, 32); MAX_REFS]; MAX_REFS]
+                    };
+                    FrameEnc {
+                        p: this.params_of(j.parity),
+                        qt: &this.qt,
+                        cost_tab: &this.cost_tab,
+                        st: j.hdr.slice_type,
+                        src: &j.src,
+                        l0,
+                        l1,
+                        parity: j.parity,
+                        qp: j.qp,
+                        aq: &j.aq,
+                        hdr: j.hdr.clone(),
+                        nal_ref_idc: j.nal_ref_idc,
+                        nal_type: if j.idr { NAL_IDR } else { NAL_SLICE },
+                        cabac_table: if j.hdr.slice_type == SliceType::I { &this.cabac_i } else { &this.cabac_pb },
+                        lam: &this.lam,
+                        bipred,
+                    }
                 })
                 .collect();
             let ids = |list: &[usize]| {
@@ -2085,9 +2153,9 @@ impl<P: Pixel> Core<P> {
             data.extend_from_slice(n);
         }
         let total_bits = data.len() as u64 * 8;
-        self.rc.update(fj.st, fj.reference, fj.qpf, fj.cplx, total_bits, fj.boost);
+        self.rc.update(fj.st, fj.reference, fj.qpf, fj.costs, total_bits, fj.boost);
         if self.record_pass1 {
-            self.rc.record_pass1(fj.st, fj.qpf, fj.cplx, total_bits);
+            self.rc.record_pass1(fj.st, fj.qpf, fj.costs.of(fj.st), total_bits);
         }
         if let (Some(rv), Some(mut r)) = (self.recon.as_mut(), recon) {
             r.pts = fj.pts;
@@ -2169,7 +2237,8 @@ struct FrameJob {
     idr: bool,
     qpf: f64,
     qpy: i32,
-    cplx: f64,
+    /// What rate control planned it by.
+    costs: ratecontrol::FrameCosts,
     /// Not a B-frame: its pictures are references.
     reference: bool,
     /// The reference frame number of a reference frame.
@@ -2568,17 +2637,31 @@ mod tests {
         (y, c(0), c(1))
     }
 
-    /// SSD + lambda * bits over a few pictures (an I and P/B ones) of [`camera`] at QP 30, with rate-distortion
-    /// optimised quantisation and intra size decisions on or off.
-    fn picture_cost(rdoq: bool) -> f64 {
+    /// A clip: picture `t` of a `w` x `h` clip as planar 4:2:0.
+    type Clip = fn(usize, usize, usize) -> (Vec<u8>, Vec<u8>, Vec<u8>);
+
+    /// SSD + lambda * bits over `n` pictures (an I and P/B ones) of [`camera`] at QP 30, with the encoder tuning
+    /// `tune` changes.
+    fn picture_cost(n: usize, tune: impl Fn(&mut EncParams)) -> f64 {
+        picture_cost_with(camera, n, |_| {}, tune)
+    }
+
+    /// [`picture_cost`] of the clip `clip` with the configuration changed by `setup`.
+    fn picture_cost_with(clip: Clip, n: usize, setup: impl Fn(&mut EncoderConfig), tune: impl Fn(&mut EncParams)) -> f64 {
+        picture_cost_of(clip, n, setup, |c| tune(&mut c.params))
+    }
+
+    /// [`picture_cost_with`] with the encoder changed by `tune` after it is made.
+    fn picture_cost_of(clip: Clip, n: usize, setup: impl Fn(&mut EncoderConfig), tune: impl Fn(&mut Core<u8>)) -> f64 {
         let (w, h) = (128usize, 96usize);
         let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
         cfg.rate = RateControl::Qp(30);
         cfg.threads = 1;
+        setup(&mut cfg);
         let mut core = Core::<u8>::new_with_extra_motion_search_starts(cfg, true).unwrap();
-        core.params.rdoq = rdoq;
+        tune(&mut core);
         core.set_recon_capture(true);
-        let frames: Vec<_> = (0..4).map(|t| camera(w, h, t)).collect();
+        let frames: Vec<_> = (0..n).map(|t| clip(w, h, t)).collect();
         let mut bits = 0usize;
         for (t, (y, u, v)) in frames.iter().enumerate() {
             let f = YuvFrame { y, u, v, y_stride: w, uv_stride: w / 2 };
@@ -2597,8 +2680,165 @@ mod tests {
     /// same QP cost less in squared error plus lambda times bits.
     #[test]
     fn rate_distortion_optimisation_lowers_the_coded_cost() {
-        let (on, off) = (picture_cost(true), picture_cost(false));
+        let (on, off) = (picture_cost(4, |p| p.rdoq = true), picture_cost(4, |p| p.rdoq = false));
         assert!(on < off * 0.98, "with {on:.0}, without {off:.0}");
+    }
+
+    /// Quality codes the P partitions whose search costs come close to the lowest and keeps the one of lowest
+    /// rate-distortion cost (against P_Skip and intra too): P pictures of 8x8 tiles moving apart cost less in squared
+    /// error plus lambda times bits than with the choice by search costs.
+    #[test]
+    fn p_partitions_by_rate_distortion_lower_the_coded_cost() {
+        let quality = |c: &mut EncoderConfig| {
+            c.preset = Preset::Quality;
+            c.bframes = 0;
+        };
+        let (on, off) = (picture_cost_with(tiles, 8, quality, |p| p.rd = true), picture_cost_with(tiles, 8, quality, |p| p.rd = false));
+        assert!(on < off * 0.99, "with {on:.0}, without {off:.0}");
+    }
+
+    /// Picture `t` of a still texture under new grain (up to 8 levels either way) in every picture.
+    fn grainy_still(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let grain = |i: usize| ((i as u32).wrapping_mul(2_654_435_761) ^ (t as u32).wrapping_mul(40_503)).wrapping_mul(2_246_822_519) >> 28;
+        let y = (0..w * h)
+            .map(|i| {
+                let (x, yy) = ((i % w) as f64, (i / w) as f64);
+                let v = 128.0 + 50.0 * (x / 7.0).sin() * (yy / 5.0).cos() + f64::from(grain(i)) - 8.0;
+                v.clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// B macroblocks whose direct prediction is worth more without its residual are coded B_Skip: B-pictures of a still
+    /// texture under grain cost less in squared error plus lambda times bits than when only a residual quantised to
+    /// nothing makes a B_Skip.
+    #[test]
+    fn b_skip_by_rate_distortion_lowers_the_coded_cost() {
+        let b = |c: &mut EncoderConfig| c.bframes = 2;
+        let cost = |on: bool| picture_cost_with(grainy_still, 10, b, |p| p.b_skip_rd = on);
+        let (on, off) = (cost(true), cost(false));
+        assert!(on < off * 0.995, "with {on:.0}, without {off:.0}");
+    }
+
+    /// A still texture fading in from black: each picture brighter than the last by the same step.
+    fn fade(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y = (0..w * h)
+            .map(|i| {
+                let (x, yy) = ((i % w) as f64, (i / w) as f64);
+                let tex = 100.0 + 60.0 * (x / 5.0).sin() * (yy / 4.0).cos() + 30.0 * ((x + yy) / 7.0).sin();
+                (16.0 + tex * t as f64 / 12.0).clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// The implicit bi-prediction weights favour the reference nearer in picture order, and weigh both alike when
+    /// they are equally far.
+    #[test]
+    fn implicit_weights_favour_the_nearer_reference() {
+        let mk = |poc: i32| RefPic::<u8> {
+            frame: Frame::new(16, 16),
+            hpel: [Plane::new(16, 16, 0), Plane::new(16, 16, 0), Plane::new(16, 16, 0)],
+            mbs: Vec::new(),
+            poc,
+            id: 0,
+            parity: None,
+            pair: 0,
+            frame_num: 0,
+            bref: false,
+        };
+        let (r0, r3) = (mk(0), mk(6));
+        let w = slice::implicit_weights(&[&r0], &[&r3], 2);
+        let (w0, w1) = w[0][0];
+        assert!(w0 > w1 && w0 + w1 == 64, "{w0} {w1}");
+        let w = slice::implicit_weights(&[&r0], &[&r3], 4);
+        assert!(w[0][0].0 < w[0][0].1, "{:?}", w[0][0]);
+        let w = slice::implicit_weights(&[&mk(2)], &[&r3], 4);
+        assert_eq!(w[0][0], (32, 32));
+    }
+
+    /// B-pictures of a fade, predicted from both sides with weights by distance (weighted_bipred_idc 2), cost less in
+    /// squared error plus lambda times bits than with the plain average of the two predictions.
+    #[test]
+    fn implicit_bipred_lowers_the_cost_of_a_fade() {
+        let b = |c: &mut EncoderConfig| c.bframes = 2;
+        let on = picture_cost_of(fade, 10, b, |_| {});
+        let off = picture_cost_of(fade, 10, b, |c| c.set_implicit_bipred(false));
+        assert!(on < off * 0.97, "with {on:.0}, without {off:.0}");
+    }
+
+    /// P macroblocks whose intra candidate is analysed even when their inter cost looks good cost less in squared error
+    /// plus lambda times bits: on smooth gradients growing brighter, intra predicts from the picture's own neighbours
+    /// what the previous picture leaves as a residual.
+    #[test]
+    fn intra_in_every_p_macroblock_lowers_the_cost() {
+        let p = |c: &mut EncoderConfig| {
+            c.bframes = 0;
+            c.rate = RateControl::Qp(22);
+        };
+        let (on, off) = (picture_cost_with(brightening, 8, p, |q| q.p_intra = true), picture_cost_with(brightening, 8, p, |q| q.p_intra = false));
+        assert!(on < off * 0.97, "with {on:.0}, without {off:.0}");
+    }
+
+    /// Smooth gradients growing brighter by a few steps per picture.
+    fn brightening(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y = (0..w * h).map(|i| (40 + (i % w) / 3 + (i / w) / 2 + 3 * t) as u8).collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// A detailed texture drifting by a fraction of a sample per picture each way, under fresh grain.
+    fn drift(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let grain = |i: usize| ((i as u32).wrapping_mul(2_654_435_761) ^ (t as u32).wrapping_mul(40_503)).wrapping_mul(2_246_822_519) >> 29;
+        let y = (0..w * h)
+            .map(|i| {
+                let (x, yy) = ((i % w) as f64 - 0.7 * t as f64, (i / w) as f64 - 0.4 * t as f64);
+                let v = 128.0 + 50.0 * (x / 3.1).sin() * (yy / 2.7).cos() + 30.0 * ((x - yy) / 4.3).sin() + f64::from(grain(i)) - 4.0;
+                v.clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// B-frames whose 16x16 bi-predictions have their two vectors refined together, each against the other's
+    /// prediction, cost less in squared error plus lambda times bits than with each list's vector searched alone.
+    #[test]
+    fn joint_bi_refinement_lowers_the_cost_of_b_frames() {
+        let cost = |steps: u8| {
+            let (w, h) = (128usize, 96usize);
+            let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
+            cfg.rate = RateControl::Qp(22);
+            cfg.threads = 1;
+            cfg.scenecut = false;
+            let mut core = Core::<u8>::new_with_extra_motion_search_starts(cfg, true).unwrap();
+            core.params.bi_refine = steps;
+            core.set_recon_capture(true);
+            let frames: Vec<_> = (0..10).map(|t| drift(w, h, t)).collect();
+            let mut packets = Vec::new();
+            for (t, (y, u, v)) in frames.iter().enumerate() {
+                packets.extend(core.try_encode(Source::Eight(&YuvFrame { y, u, v, y_stride: w, uv_stride: w / 2 }), t as i64).unwrap());
+            }
+            packets.extend(core.flush());
+            let b: Vec<&Packet> = packets.iter().filter(|p| p.frame_type == FrameType::B).collect();
+            let bits: usize = b.iter().map(|p| p.data.len() * 8).sum();
+            let ssd: u64 = core
+                .take_recon()
+                .iter()
+                .filter(|r| b.iter().any(|p| p.pts == r.pts))
+                .map(|r| r.y.iter().zip(&frames[r.pts as usize].0).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum::<u64>())
+                .sum();
+            ssd as f64 + 0.85 * 2f64.powf((24.0 - 12.0) / 3.0) * bits as f64
+        };
+        let (on, off) = (cost(1), cost(0));
+        assert!(on < off * 0.98, "with {on:.0}, without {off:.0}");
+    }
+
+    /// Inter macroblocks coded with both transform sizes, the one of lower rate-distortion cost kept, cost less in
+    /// squared error plus lambda times bits than with the size the Hadamard costs of the residual pick.
+    #[test]
+    fn transform_size_by_rate_distortion_lowers_the_coded_cost() {
+        let (on, off) = (picture_cost(8, |p| p.rd_t8 = true), picture_cost(8, |p| p.rd_t8 = false));
+        assert!(on < off * 0.995, "with {on:.0}, without {off:.0}");
     }
 
     /// The nal_ref_idc of the first slice of each packet, with the packet's frame type.
@@ -2730,6 +2970,128 @@ mod tests {
             gap(&with),
             gap(&without)
         );
+    }
+
+    /// Picture `t` of a still gradient with faint texture that changes in every picture: a few levels of checkerboard
+    /// in a different 8x8 block of each macroblock, enough for an inter block to code one or two small levels.
+    fn faint_changes(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y = (0..w * h)
+            .map(|i| {
+                let (x, yy) = (i % w, i / w);
+                let quadrant = ((x / 8) % 2) + 2 * ((yy / 8) % 2);
+                let faint = if quadrant == t % 4 && (x + yy) % 2 == 0 { 3 } else { 0 };
+                (60 + x + yy / 2 + faint) as u8
+            })
+            .collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// Luma squared error of the predicted pictures of [`faint_changes`] coded at QP 22 (one I picture, then P
+    /// pictures), with coefficient decimation as `decimate` says.
+    fn faint_error(decimate: bool) -> u64 {
+        let (w, h) = (64usize, 64usize);
+        let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
+        cfg.rate = RateControl::Qp(22);
+        cfg.bframes = 0;
+        cfg.threads = 1;
+        cfg.scenecut = false;
+        let mut core = Core::<u8>::new_with_extra_motion_search_starts(cfg, true).unwrap();
+        core.params.decimate = decimate;
+        core.set_recon_capture(true);
+        let frames: Vec<_> = (0..8).map(|t| faint_changes(w, h, t)).collect();
+        for (t, (y, u, v)) in frames.iter().enumerate() {
+            core.try_encode(Source::Eight(&YuvFrame { y, u, v, y_stride: w, uv_stride: w / 2 }), t as i64).unwrap();
+        }
+        core.flush();
+        core.take_recon()
+            .iter()
+            .filter(|r| r.pts > 0)
+            .map(|r| r.y.iter().zip(&frames[r.pts as usize].0).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum::<u64>())
+            .sum()
+    }
+
+    /// Balanced keeps the small levels its rate-distortion optimised quantiser chose: faint texture that changes from
+    /// picture to picture is coded, where decimating inter blocks of a few scattered levels left the previous picture's.
+    #[test]
+    fn faint_changes_are_coded_not_decimated() {
+        let core = Core::<u8>::new_with_extra_motion_search_starts(EncoderConfig::new(64, 64, 30, 1), true).unwrap();
+        assert!(core.params.rdoq && !core.params.decimate, "Balanced quantises rate-distortion optimised and keeps what it chose");
+        let (kept, decimated) = (faint_error(false), faint_error(true));
+        assert!(kept * 10 < decimated * 9, "squared error of the P pictures: {kept} kept, {decimated} decimated");
+    }
+
+    /// Picture `t` of a clip whose 8x8 tiles each move their own way, one of nine directions at a sample per picture,
+    /// over a smooth texture: a macroblock's quadrants want vectors of their own.
+    fn tiles(w: usize, h: usize, t: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let tex = |x: f64, y: f64| 128.0 + 50.0 * (x / 3.0).sin() * (y / 4.0).cos() + 20.0 * ((x + y) / 5.0).sin();
+        let y = (0..w * h)
+            .map(|i| {
+                let (x, yy) = (i % w, i / w);
+                let k = (x / 8 + 3 * (yy / 8)) % 9;
+                let (vx, vy) = ((k % 3) as f64 - 1.0, (k / 3) as f64 - 1.0);
+                tex(x as f64 - vx * t as f64, yy as f64 - vy * t as f64).clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        (y, vec![128; w * h / 4], vec![128; w * h / 4])
+    }
+
+    /// Quality at QP 26 with two B-frames on [`tiles`], with B_8x8 macroblocks on or off and the inter transform size
+    /// chosen by rate-distortion cost (`rd_t8`) or by Hadamard costs: the B-frames' squared error plus lambda times their
+    /// bits, and the stream.
+    fn tiles_b_cost(b8x8: bool, rd_t8: bool) -> (f64, Vec<u8>, Vec<ReconFrame>) {
+        let (w, h) = (64usize, 64usize);
+        let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
+        cfg.preset = Preset::Quality;
+        cfg.rate = RateControl::Qp(26);
+        cfg.threads = 1;
+        cfg.scenecut = false;
+        let mut core = Core::<u8>::new_with_extra_motion_search_starts(cfg, true).unwrap();
+        core.params.b8x8 = b8x8;
+        core.params.rd_t8 = rd_t8;
+        // the plain average of the two predictions: with the implicit weights, the moving tiles' bi-predicted 16x16
+        // blocks leave B_8x8 less to gain (0.4% at Hadamard transform sizes)
+        core.set_implicit_bipred(false);
+        core.set_recon_capture(true);
+        let frames: Vec<_> = (0..10).map(|t| tiles(w, h, t)).collect();
+        let mut packets = Vec::new();
+        for (t, (y, u, v)) in frames.iter().enumerate() {
+            packets.extend(core.try_encode(Source::Eight(&YuvFrame { y, u, v, y_stride: w, uv_stride: w / 2 }), t as i64).unwrap());
+        }
+        packets.extend(core.flush());
+        let b_pts: Vec<i64> = packets.iter().filter(|p| p.frame_type == FrameType::B).map(|p| p.pts).collect();
+        let bits: usize = packets.iter().filter(|p| p.frame_type == FrameType::B).map(|p| p.data.len() * 8).sum();
+        let mut recon = core.take_recon();
+        recon.sort_by_key(|r| r.pts);
+        let ssd: u64 = recon
+            .iter()
+            .filter(|r| b_pts.contains(&r.pts))
+            .map(|r| r.y.iter().zip(&frames[r.pts as usize].0).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum::<u64>())
+            .sum();
+        let stream = packets.iter().flat_map(|p| p.data.iter().copied()).collect();
+        (ssd as f64 + 0.85 * 2f64.powf((28.0 - 12.0) / 3.0) * bits as f64, stream, recon)
+    }
+
+    /// B_8x8 macroblocks, each quadrant from list 0, list 1, both or in direct mode with a vector of its own, code
+    /// B-frames whose quadrants move apart at a lower cost, in a stream the decoder reproduces exactly. With the
+    /// transform size chosen by rate-distortion cost both costs are lower, the one without B_8x8 more so.
+    #[test]
+    fn b_8x8_lowers_the_cost_of_quadrants_moving_apart() {
+        let ((with, _, _), (without, _, _)) = (tiles_b_cost(true, false), tiles_b_cost(false, false));
+        assert!(with < without * 0.97, "B-frames' cost with the Hadamard transform size: {with:.0} with B_8x8, {without:.0} without");
+        let ((with, stream, recon), (without, _, _)) = (tiles_b_cost(true, true), tiles_b_cost(false, true));
+        assert!(with < without * 0.99, "B-frames' cost: {with:.0} with B_8x8, {without:.0} without");
+        #[cfg(feature = "h264-decode")]
+        {
+            let mut dec = crate::h264::decode::Decoder::new();
+            let mut pics = dec.decode(&stream, 0).unwrap();
+            pics.extend(dec.flush());
+            assert_eq!(pics.len(), recon.len());
+            for (i, (p, r)) in pics.iter().zip(&recon).enumerate() {
+                assert!(p.y == r.y && p.u == r.u && p.v == r.v, "picture {i} decodes differently from the reconstruction");
+            }
+        }
+        #[cfg(not(feature = "h264-decode"))]
+        let _ = (stream, recon);
     }
 
     /// A recycled `MbInfo` buffer must come back as all-default entries, whatever the previous picture left in it.

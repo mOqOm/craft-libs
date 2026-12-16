@@ -98,6 +98,9 @@ pub struct MbInfo {
     /// The 8x8 quadrants (bit per raster quadrant) predicted in direct mode: all four of a B_Skip or B_Direct_16x16
     /// macroblock, the B_Direct_8x8 sub-macroblocks of a B_8x8 one.
     pub direct8x8: u8,
+    /// A field macroblock of an MBAFF frame (its pair is a field pair): its vectors are in field units and its
+    /// reference indices name fields.
+    pub field: bool,
 }
 
 impl Default for MbInfo {
@@ -117,6 +120,7 @@ impl Default for MbInfo {
             mv: [[Mv::ZERO; 16]; 2],
             mvd: [[[0; 2]; 16]; 2],
             direct8x8: 0,
+            field: false,
         }
     }
 }

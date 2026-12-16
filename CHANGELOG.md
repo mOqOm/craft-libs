@@ -415,6 +415,16 @@ All crates share the workspace version. See [the versioning policy](docs/version
 - Breaking: `matroska::ebml::uint` returns `Option<u64>` and `matroska::ebml::int` returns `Option<i64>`, `None` for
   data over the new `matroska::ebml::MAX_INT_LEN` (8) bytes; 0 to 8 bytes read as before. No app used them at the time
   of writing. Migrate by treating `None` as an absent element, for example `uint(data).unwrap_or(default)`.
+### craft-media: the samples an MP4 or MOV file cut short still holds
+
+- `isobmff::Track::held_samples` gives a track's samples up to the last one whose bytes are in the file, so an app can
+  play a file cut short (a recording that stopped, a download that did not finish) to its end. `Track::samples` and the
+  durations stay as the file declares them.
+- `Track::sample_at_pts`, `Track::sample_at_presentation_time` and `Mp4File::sample_at_pts` go by these samples in a
+  file cut short: a time after the cut gives the last sample the file holds, not one that fails to read. Whole files,
+  and files of which only the headers were opened, read as before.
+- A chunk of uncompressed audio that the file ends inside, read as one sample before, is now two: its whole frames in
+  the file, then the rest. ffmpeg writes the sound of an audio-only PCM MOV as one chunk, so a cut one held no sample.
 
 ### craft-media-source: a video stream's Dolby Vision configuration
 

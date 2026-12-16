@@ -644,7 +644,7 @@ mod tests {
     use crate::h264::encode::nal::{NAL_SLICE, SliceHeader, SliceType};
     use crate::h264::encode::picture::{Frame, build_hpel};
     use crate::h264::encode::pixel::Depth;
-    use crate::h264::encode::slice::{Band, FrameEnc, implicit_weights};
+    use crate::h264::encode::slice::{Band, FrameEnc, PairMode, implicit_weights};
     use crate::h264::encode::{Core, EncoderConfig, Preset};
 
     /// Luma, Cb and Cr of a flat picture or block.
@@ -737,6 +737,9 @@ mod tests {
             cabac_table: &core.cabac_pb,
             lam: &core.lam,
             bipred,
+            mbaff: false,
+            fl: Default::default(),
+            pair_mode: PairMode::Trial,
         };
         let mut mbs = [MbInfo::default()];
         let band = Band { y: &mut [], u: &mut [], v: &mut [], ys: 0, cs: 0 };

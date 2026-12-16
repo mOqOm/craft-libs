@@ -1115,7 +1115,9 @@ mod track_title_tests {
         w.set_creation_time(Some(1));
         let i = w.add_track(TrackConfig::new(SampleEntry::jpeg(64, 48), 1000)).unwrap();
         w.write_sample(i, WriteSample { data: &[1; 8], duration: 40, composition_offset: 0, is_sync: true }).unwrap();
-        let f = open(w.finish().unwrap().into_inner()).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let len = bytes.len() as u64;
+        let f = open(bytes).unwrap();
         let t = &f.tracks[0];
         let mut built = Track {
             id: t.id,
@@ -1144,8 +1146,9 @@ mod track_title_tests {
             sync_index: Vec::new(),
             pts_order: Vec::new(),
             mpeg_audio: t.mpeg_audio.clone(),
+            held: 0,
         };
-        built.finish_indexes();
+        built.finish_indexes(len);
         assert_eq!(&built, t);
     }
 }

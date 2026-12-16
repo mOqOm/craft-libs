@@ -69,8 +69,12 @@ impl<T: Pixel> SliceDecoder<'_, T> {
             self.start_mb(addr, field);
             let skip = !intra_slice && self.decode_skip_flag(&mut c);
             let decoded = if skip { self.decode_skip() } else { self.decode_mb_cabac(&mut c) };
+            // a macroblock decoded past the end of the data broke off inside it
+            let decoded = decoded.and_then(|()| {
+                ensure!(!c.overrun(), "CABAC read past end of slice data");
+                Ok(())
+            });
             self.end_mb(addr, decoded)?;
-            ensure!(!c.overrun(), "CABAC read past end of slice data");
             if c.decode_terminate() == 1 {
                 break;
             }
@@ -145,9 +149,13 @@ impl<T: Pixel> SliceDecoder<'_, T> {
         self.start_mb(m, field);
         let skip = skip.unwrap_or_else(|| !self.sh.slice_type.is_intra() && self.decode_skip_flag(c));
         let decoded = if skip { self.decode_skip() } else { self.decode_mb_cabac(c) };
+        // a macroblock decoded past the end of the data broke off inside it
+        let decoded = decoded.and_then(|()| {
+            ensure!(!c.overrun(), "CABAC read past end of slice data");
+            Ok(())
+        });
         self.end_mb(m, decoded)?;
         *done = true;
-        ensure!(!c.overrun(), "CABAC read past end of slice data");
         Ok(())
     }
 

@@ -68,12 +68,8 @@ impl<T: Pixel> SliceDecoder<'_, T> {
             self.pic.reserve_mbs(1)?;
             self.start_mb(addr, field);
             let skip = !intra_slice && self.decode_skip_flag(&mut c);
-            if skip {
-                self.decode_skip()?;
-            } else {
-                self.decode_mb_cabac(&mut c)?;
-            }
-            self.pic.mb_done(addr)?;
+            let decoded = if skip { self.decode_skip() } else { self.decode_mb_cabac(&mut c) };
+            self.end_mb(addr, decoded)?;
             ensure!(!c.overrun(), "CABAC read past end of slice data");
             if c.decode_terminate() == 1 {
                 break;
@@ -119,23 +115,39 @@ impl<T: Pixel> SliceDecoder<'_, T> {
                 self.start_mb(top, inferred);
                 field = self.decode_field_flag(c);
             }
-            for (m, is_top) in [(top, true), (bottom, false)] {
-                self.pic.reserve_mbs(1)?;
-                self.start_mb(m, field);
-                let skip = if is_top { skip_top } else { skip_bottom.unwrap_or_else(|| !intra_slice && self.decode_skip_flag(c)) };
-                if skip {
-                    self.decode_skip()?;
-                } else {
-                    self.decode_mb_cabac(c)?;
+            let mut done = [false; 2];
+            let mut result = self.decode_pair_mb_cabac(c, top, field, Some(skip_top), &mut done[0]);
+            if result.is_ok() {
+                result = self.decode_pair_mb_cabac(c, bottom, field, skip_bottom, &mut done[1]);
+            }
+            if let Err(e) = result {
+                // both macroblocks may have been started for the pair's flags: one not decoded
+                // reads as missing
+                for (m, d) in [(top, done[0]), (bottom, done[1])] {
+                    if !d {
+                        self.forget_started_mb(m);
+                    }
                 }
-                self.pic.mb_done(m)?;
-                ensure!(!c.overrun(), "CABAC read past end of slice data");
+                return Err(e);
             }
             if c.decode_terminate() == 1 {
                 break;
             }
             addr += 2;
         }
+        Ok(())
+    }
+
+    /// One macroblock `m` of an MBAFF pair: `skip` is its mb_skip_flag when already decoded.
+    /// `done` is set once the macroblock counts as decoded.
+    fn decode_pair_mb_cabac(&mut self, c: &mut Cabac, m: usize, field: bool, skip: Option<bool>, done: &mut bool) -> Result<()> {
+        self.pic.reserve_mbs(1)?;
+        self.start_mb(m, field);
+        let skip = skip.unwrap_or_else(|| !self.sh.slice_type.is_intra() && self.decode_skip_flag(c));
+        let decoded = if skip { self.decode_skip() } else { self.decode_mb_cabac(c) };
+        self.end_mb(m, decoded)?;
+        *done = true;
+        ensure!(!c.overrun(), "CABAC read past end of slice data");
         Ok(())
     }
 

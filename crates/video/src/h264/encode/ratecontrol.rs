@@ -161,6 +161,8 @@ pub struct ScanPlan {
     before: Vec<f64>,
     /// The budget of a frame of each entry, averaged over about a second around it.
     local: Vec<f64>,
+    /// The scan's weight of a frame of each entry: what it is expected to cost at one rate factor.
+    weight: Vec<f64>,
     span: f64,
     frames: f64,
 }
@@ -273,7 +275,7 @@ impl ScanPlan {
         for e in 0..n {
             before[e + 1] = before[e] + share[e] * count(e);
         }
-        Some(ScanPlan { before, local: smooth(&share), span: span as f64, frames: total })
+        Some(ScanPlan { before, local: smooth(&share), weight: per, span: span as f64, frames: total })
     }
 
     /// The budgets the first `k` frames are to take (the frames past the scan one each).
@@ -297,6 +299,24 @@ impl ScanPlan {
             return 1.0;
         }
         self.local.get((k / self.span) as usize).copied().unwrap_or(1.0)
+    }
+
+    /// How many times the scan's weight of frame `k` the frames of the `n` after it weigh on average, as far as the
+    /// scan goes (`None` when no scanned frame follows).
+    fn ahead_ratio(&self, k: f64, n: f64) -> Option<f64> {
+        if !(k >= 0.0 && n >= 1.0) || k + 1.0 >= self.frames {
+            return None;
+        }
+        let weight = |f: f64| self.weight.get((f / self.span) as usize).copied();
+        let here = weight(k)?;
+        let last = (k + n).min(self.frames - 1.0);
+        let (mut sum, mut count, mut f) = (0.0, 0.0, k + 1.0);
+        while f <= last {
+            sum += weight(f)?;
+            count += 1.0;
+            f += 1.0;
+        }
+        (count > 0.0 && here > 0.0).then(|| sum / count / here)
     }
 }
 
@@ -742,11 +762,12 @@ impl RateControl {
     }
 
     /// 1-pass ABR: forget what the frames coded so far taught the rate model, and let the next frame set the virtual
-    /// history as the first one did. After an opening that is all but empty (black, a plain card) they say nothing
-    /// about the picture that follows: their sizes are headers and skipped macroblocks, so the model took that
-    /// picture, often a whole IDR, for nearly free as well, and planned several seconds' bits for it. The bits
-    /// spent so far, and those left unspent, still count in the overflow correction, as do those of the B-frames
-    /// planned before that picture and not yet coded.
+    /// history as the first one did (with a plan of the whole clip, no cheaper than the scan finds the frames after
+    /// it). After an opening that is all but empty (black, a plain card) they say nothing about the picture that
+    /// follows: their sizes are headers and skipped macroblocks, so the model took that picture, often a whole IDR, for
+    /// nearly free as well, and planned several seconds' bits for it. The bits spent so far, and those left unspent,
+    /// still count in the overflow correction, as do those of the B-frames planned before that picture and not yet
+    /// coded.
     fn start_over(&mut self) {
         self.coef = INITIAL_COEF;
         self.coef_n = [0; 4];
@@ -800,8 +821,24 @@ impl RateControl {
                 // guess starves the opening second of bits. Pricing every virtual frame as a P frame did that too:
                 // with B-frames, most inter frames cost a fraction of a P frame. After the model started over, until
                 // the lookahead's credit takes over, busier frames in the lookahead raise the price (`busier_ahead`).
+                // With a plan of the whole clip instead, a virtual frame costs at least what the scan expects of the
+                // second of frames after the one the model starts over with: their mean weight over that frame's,
+                // times its term. Priced by that frame alone, the dim first picture of a fade from black, the history
+                // took the brighter pictures to come for as cheap, and the pictures after it were coded at the finest
+                // quantisers with what the black opening left unspent (a 40-picture 1080p fade at 35 Mbit/s: 10% over
+                // its target, its worst picture at 90.0 VMAF; priced by the scan, 5% over and 91.4).
                 let fps = self.fps;
-                let (pn0, c0) = *self.prior.get_or_insert_with(|| (fps.max(1.0), if t == SliceType::I { 0.5 * cplx } else { cplx }));
+                let (pn0, c0) = match self.prior {
+                    Some(prior) => prior,
+                    None => {
+                        let mut c0 = if t == SliceType::I { 0.5 * cplx } else { cplx };
+                        let plan = self.plan.as_ref().filter(|_| !self.first_pass && self.model_from > 0);
+                        if let Some(ratio) = plan.and_then(|p| p.ahead_ratio(self.frames as f64, fps)) {
+                            c0 = c0.max((ratio * term).powf(1.0 / QCOMP));
+                        }
+                        *self.prior.insert((fps.max(1.0), c0))
+                    }
+                };
                 let per_frame = self.inter_term(c0);
                 let coded = self.frames.saturating_sub(self.model_from) as f64;
                 let fade = (1.0 - coded / pn0).max(0.0);
@@ -1304,6 +1341,51 @@ mod tests {
         assert!(planned[34].2 != 0.0, "no credit 12 frames after the model started over: {:?}", planned[34]);
         let both: Vec<usize> = (0..48).filter(|&k| planned[k].1 != 1.0 && planned[k].2 != 0.0).collect();
         assert!(both.is_empty(), "frames priced by the frames ahead and credited: {both:?}");
+    }
+
+    /// With a plan, a model that starts over with the dim first picture of a fade from black (an I frame after a second
+    /// of black) prices the virtual history by the brighter pictures the scan finds in the second after it, not by
+    /// that picture alone; after a cut from black to a scene, whose inter frames the scan finds far cheaper than its I
+    /// frame, the price is the one without a plan's say. Neither changes without a plan.
+    #[test]
+    fn one_pass_with_a_plan_prices_the_history_after_black_by_the_frames_ahead() {
+        let (black, dim) = (costs(1_000.0, 500.0), costs(8e5, 1e5));
+        // the complexity of a virtual frame once the model started over with the dim picture, under a scan (or none)
+        // in which the frames after it weigh `ahead` (the black ones a hundredth of it)
+        let price = |ahead: Option<f64>| {
+            let mut rc = RateControl::new(RcKind::Abr { kbps: 8_000 }, 24.0, None, None, 250, 2, TypeFactors::new(true));
+            let term = rate_term(dim.intra);
+            if let Some(ahead) = ahead {
+                let weights: Vec<f64> = (0..96usize)
+                    .map(|k| match k {
+                        0..24 => 0.01 * term,
+                        24 => term,
+                        _ => ahead,
+                    })
+                    .collect();
+                rc.set_scan(&weights, 1, 96);
+            }
+            for n in 0..24usize {
+                let t = match n {
+                    0 => SliceType::I,
+                    _ if n % 3 == 1 => SliceType::P,
+                    _ => SliceType::B,
+                };
+                let qp = rc.frame_qp(t, false, black, n, 1.0);
+                rc.update(t, false, qp, black, (0.5 * black.of(t) / qp2qscale(qp)) as u64, 1.0);
+            }
+            rc.frame_qp(SliceType::I, false, dim, 24, 1.0);
+            assert!(rc.model_from == 24, "the model did not start over with the dim picture");
+            rc.prior.map_or(0.0, |p| p.1)
+        };
+        let alone = 0.5 * dim.intra;
+        assert!((price(None) - alone).abs() < 1e-6, "{:.0} without a plan", price(None));
+        // a fade: each inter frame of the second ahead costs twice the dim picture's intra term
+        let fade = price(Some(2.0 * rate_term(dim.intra)));
+        assert!(fade > 2.0 * alone, "{fade:.0} with brighter pictures ahead, {alone:.0} by the dim picture alone");
+        // a cut: the inter frames cost the scene's inter term
+        let cut = price(Some(rate_term(dim.inter)));
+        assert!((cut - alone).abs() < 1e-6, "{cut:.0} with a scene's inter frames ahead, {alone:.0} by its I frame alone");
     }
 
     /// One pass codes a frame finer when calmer frames are coming (the bits they leave are spent ahead of them) and

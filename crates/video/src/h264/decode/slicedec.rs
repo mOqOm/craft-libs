@@ -191,11 +191,55 @@ impl<T: Pixel> PicState<T> {
         let publish_limit = if finished { self.mb_h } else { self.rows_deblocked.saturating_sub(unit) };
         while self.rows_published < publish_limit {
             let r = self.rows_published;
+            self.fill_missing_mbs(r);
             let slices = &self.slices;
             let ids = |st: &MbState, l: usize, ri: i8| slices.get(st.slice_num as usize).and_then(|s| s.ref_id(st, l, ri)).unwrap_or(u64::MAX);
             let row = Frame::make_row(&self.planes, r, &self.mbs, &ids);
             self.frame.publish(r, row);
             self.rows_published += 1;
+        }
+    }
+
+    /// Set the macroblocks of row `r` that no slice decoded (slice data lost, cut short, or broken
+    /// off inside the macroblock: [`SliceDecoder::drop_unfinished`]) to mid-gray, the decoder's
+    /// placeholder for missing samples. The picture's buffers may be recycled from an earlier
+    /// picture, and which one depends on when other pictures' jobs finished, so their old samples
+    /// must not show. Nothing reads these macroblocks before: intra prediction and deblocking treat
+    /// a macroblock without a slice as unavailable.
+    ///
+    /// Both macroblocks of an MBAFF pair reach into both of its rows when the pair is a field pair
+    /// (each takes every other line), so there the whole pair is filled with its top row: a missing
+    /// macroblock beside a decoded field macroblock takes the lines of its own parity.
+    fn fill_missing_mbs(&mut self, r: usize) {
+        let fmt = self.planes.fmt;
+        let (w, width, cwidth, mbhc) = (self.mb_w, self.planes.width, self.planes.cwidth, fmt.mbhc());
+        let luma = T::from_i32(1 << (fmt.bit_depth_luma - 1));
+        let chroma = T::from_i32(1 << (fmt.bit_depth_chroma - 1));
+        let rows = if self.mbaff { (r & !1)..((r & !1) + 2).min(self.mb_h) } else { r..r + 1 };
+        for y in rows {
+            for x in 0..w {
+                if self.mbs.get(y * w + x).is_none_or(|st| st.slice_num != u32::MAX) {
+                    continue;
+                }
+                let partner = if self.mbaff { self.mbs.get((y ^ 1) * w + x) } else { None };
+                let field = partner.is_some_and(|p| p.slice_num != u32::MAX && p.field);
+                // first luma line, first chroma line, line step
+                let (ly, cy, step) = if field { ((y & !1) * 16 + (y & 1), (y & !1) * mbhc + (y & 1), 2) } else { (y * 16, y * mbhc, 1) };
+                for i in 0..16 {
+                    let o = (ly + i * step) * width + x * 16;
+                    if let Some(s) = self.planes.y.get_mut(o..o + 16) {
+                        s.fill(luma);
+                    }
+                }
+                for i in 0..mbhc {
+                    let o = (cy + i * step) * cwidth + x * 8;
+                    for plane in [&mut self.planes.cb, &mut self.planes.cr] {
+                        if let Some(s) = plane.get_mut(o..o + 8) {
+                            s.fill(chroma);
+                        }
+                    }
+                }
+            }
         }
     }
 }

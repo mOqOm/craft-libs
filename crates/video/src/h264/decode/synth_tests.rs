@@ -7,7 +7,7 @@
 
 use crate::frame::{Samples, VideoFrame};
 use crate::h264::decode::cabac::{Cabac, NEXT_STATE, RANGE_TAB_LPS};
-use crate::h264::decode::{ChromaFormat, DecodedPicture, Decoder, PictureStructure, Plane};
+use crate::h264::decode::{ChromaFormat, DecodedPicture, Decoder, Picture, PictureStructure, Plane};
 use craft_media::bitstream::{BitWriter, escape_rbsp};
 
 const MB_W: usize = 4;
@@ -1301,6 +1301,75 @@ fn slice_qp_addition_does_not_overflow() {
     }
 }
 
+/// An IDR picture of I_PCM macroblocks whose only slice ends after the first macroblock row, and
+/// the samples of that row. With `cut`, the slice goes on into a fifth macroblock whose I_PCM
+/// samples break off (lost data).
+fn partial_picture(cut: bool, cabac: bool) -> (Vec<u8>, Vec<Option<Vec<u8>>>) {
+    let mut seed = 21u32;
+    let row: Vec<Option<Vec<u8>>> = (0..MB_W).map(|_| Some(random_mb(&mut seed))).collect();
+    let mut mbs = row.clone();
+    if cut {
+        mbs.push(Some(random_mb(&mut seed)));
+    }
+    let mut slice = slice_nal(&Pic { idr: true, frame_num: 0, ref_idc: 3, mbs, ..Default::default() }, cabac);
+    if cut {
+        slice.truncate(slice.len() - 200);
+    }
+    (slice, row)
+}
+
+/// Macroblocks that no slice decoded (the slice ended early, or its data broke off inside one)
+/// are mid-gray, the same whatever pictures the decoder decoded before and with any number of
+/// threads. Picture buffers are recycled, and which earlier picture's buffer a picture got
+/// depended on when the other pictures' jobs finished: these macroblocks showed that picture's
+/// old samples (black in a new buffer), so damaged input decoded differently from run to run
+/// (#9343).
+#[test]
+fn macroblocks_no_slice_decoded_are_gray_whatever_was_decoded_before() {
+    let (w, h) = (MB_W * 16, MB_H * 16);
+    let gray = (vec![128u8; w * h], vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+    let mut seed = 31u32;
+    let full: Vec<Option<Vec<u8>>> = (0..NMB).map(|_| Some(random_mb(&mut seed))).collect();
+    for (cabac, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        let earlier = slice_nal(&Pic { idr: true, frame_num: 0, ref_idc: 3, mbs: full.clone(), ..Default::default() }, cabac);
+        let mut head = sps(if cabac { 77 } else { 66 }, 1, false, PocType::T2);
+        head.extend(pps(cabac, false));
+        let (partial, row) = partial_picture(cut, cabac);
+        let mbs: Vec<Option<Vec<u8>>> = (0..NMB).map(|i| row.get(i).cloned().flatten()).collect();
+        let want = render(&mbs, Some(&gray));
+        let mut seen: Vec<(String, Picture)> = Vec::new();
+        for threads in [1, 4] {
+            for before in 0..3 {
+                let mut stream = head.clone();
+                for _ in 0..before {
+                    stream.extend(&earlier);
+                }
+                stream.extend(&partial);
+                let mut dec = Decoder::with_threads(threads);
+                let (mut out, mut failed) = match dec.decode(&stream, 0) {
+                    Ok(pics) => (pics, false),
+                    Err(_) => (Vec::new(), true),
+                };
+                out.extend(dec.flush());
+                failed |= dec.take_error().is_some();
+                let case = format!("cabac {cabac}, cut {cut}, {threads} threads, {before} pictures before");
+                // The broken-off macroblock is an error; a decoding thread may report it after
+                // `flush` has returned, so only the inline decoder is held to it here.
+                if threads == 1 {
+                    assert_eq!(failed, cut, "{case}: error reported");
+                }
+                assert_eq!(out.len(), before + 1, "{case}");
+                seen.push((case, out.swap_remove(before)));
+            }
+        }
+        let (alone, first) = &seen[0];
+        for (case, p) in &seen[1..] {
+            assert!(p.y == first.y && p.u == first.u && p.v == first.v, "{case}: the partial picture differs from {alone}");
+        }
+        assert!(first.y == want.0 && first.u == want.1 && first.v == want.2, "cabac {cabac}, cut {cut}: missing macroblocks are not gray");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Field pictures (PAFF)
 // ------------------------------------------------------------------------------------------------
@@ -2253,6 +2322,108 @@ fn mbaff_slice_cut_between_the_macroblocks_of_a_pair() {
                 dec.flush();
                 assert_eq!(dec.caught_panics(), 0, "cabac={cabac} len={len} threads={threads}");
             }
+        }
+    }
+}
+
+/// [`macroblocks_no_slice_decoded_are_gray_whatever_was_decoded_before`] in MBAFF frames: an IDR
+/// frame whose slice holds a field pair and a frame pair and then ends (the rest of the frame has
+/// no slice data), or holds a frame pair and a field pair whose bottom macroblock's I_PCM samples
+/// break off. A missing macroblock beside a decoded field macroblock is gray on the lines of its
+/// own parity only.
+#[test]
+fn mbaff_macroblocks_no_slice_decoded_are_gray_whatever_was_decoded_before() {
+    let (w, h) = (MB_W * 16, FRAME_MB_H * 16);
+    let gray = (vec![128u8; w * h], vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+    let mut seed = 41u32;
+    let mut pcm = |field: bool| Pair { field, mbs: Some([random_mb(&mut seed), random_mb(&mut seed)]), top_skip: false };
+    let full: Vec<Pair> = (0..PAIRS).map(|i| pcm(i % 2 == 1)).collect();
+    let (frame_pair, field_pair) = (pcm(false), pcm(true));
+    let idr = Pic { idr: true, frame_num: 0, ref_idc: 3, poc_lsb: Some(0), ..Default::default() };
+    for (cabac, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut head = interlaced_sps_with(77, true);
+        head.extend(pps(cabac, false));
+        let earlier = mbaff_slice_nal(&idr, &full, cabac);
+        let pairs = if cut { vec![frame_pair.clone(), field_pair.clone()] } else { vec![field_pair.clone(), frame_pair.clone()] };
+        let mut partial = mbaff_slice_nal(&idr, &pairs, cabac);
+        let mut shown = pairs.clone();
+        if cut {
+            partial.truncate(partial.len() - 200);
+            if let Some(mbs) = &mut shown[1].mbs {
+                mbs[1] = vec![128; 384];
+            }
+        }
+        let want = render_mbaff(&shown, Some(&gray));
+        let mut seen: Vec<(String, Picture)> = Vec::new();
+        for threads in [1, 4] {
+            for before in 0..3 {
+                let mut stream = head.clone();
+                for _ in 0..before {
+                    stream.extend(&earlier);
+                }
+                stream.extend(&partial);
+                let mut dec = Decoder::with_threads(threads);
+                let (mut out, mut failed) = match dec.decode(&stream, 0) {
+                    Ok(pics) => (pics, false),
+                    Err(_) => (Vec::new(), true),
+                };
+                out.extend(dec.flush());
+                failed |= dec.take_error().is_some();
+                let case = format!("cabac {cabac}, cut {cut}, {threads} threads, {before} pictures before");
+                if threads == 1 {
+                    assert_eq!(failed, cut, "{case}: error reported");
+                }
+                assert_eq!(out.len(), before + 1, "{case}");
+                seen.push((case, out.swap_remove(before)));
+            }
+        }
+        let (alone, first) = &seen[0];
+        for (case, p) in &seen[1..] {
+            assert!(p.y == first.y && p.u == first.u && p.v == first.v, "{case}: the partial picture differs from {alone}");
+        }
+        assert!(first.y == want.0 && first.u == want.1 && first.v == want.2, "cabac {cabac}, cut {cut}: missing macroblocks are not gray");
+    }
+}
+
+/// An MBAFF P slice (skipped field and frame pairs, an I_PCM field pair, a pair whose skipped top
+/// macroblock comes with a coded bottom one) cut off at every length, the rest of the frame
+/// without slice data. The cut picture must be the same whether its picture buffer comes from
+/// the IDR frame it predicts from or from a non-reference picture of other samples decoded in
+/// between: no macroblock the cut slice started without finishing may keep old samples.
+#[test]
+fn mbaff_p_slice_cut_anywhere_shows_no_old_samples() {
+    for cabac in [false, true] {
+        let mut seed = 61u32;
+        let mut pcm = |field: bool| Pair { field, mbs: Some([random_mb(&mut seed), random_mb(&mut seed)]), top_skip: false };
+        let i_pairs: Vec<Pair> = (0..PAIRS).map(|i| pcm(i % 3 == 1)).collect();
+        let other: Vec<Pair> = (0..PAIRS).map(|_| pcm(false)).collect();
+        let (field_pair, mut last) = (pcm(true), pcm(true));
+        last.top_skip = true;
+        let skip = |field: bool| Pair { field, mbs: None, top_skip: false };
+        let p_pairs = vec![skip(true), skip(false), field_pair, last];
+        let mut head = interlaced_sps_with(77, true);
+        head.extend(pps(cabac, false));
+        head.extend(mbaff_slice_nal(&Pic { idr: true, frame_num: 0, ref_idc: 3, poc_lsb: Some(0), ..Default::default() }, &i_pairs, cabac));
+        let between = mbaff_slice_nal(&Pic { frame_num: 1, ref_idc: 0, poc_lsb: Some(2), ..Default::default() }, &other, cabac);
+        let slice = mbaff_slice_nal(&Pic { frame_num: 1, ref_idc: 2, poc_lsb: Some(4), ..Default::default() }, &p_pairs, cabac);
+        let last_picture = |stream: &[u8]| {
+            let mut dec = Decoder::with_threads(1);
+            let mut out = dec.decode(stream, 0).unwrap_or_default();
+            out.extend(dec.flush());
+            out.pop()
+        };
+        for len in 8..=slice.len() {
+            let alone = last_picture(&[&head[..], &slice[..len]].concat());
+            let after = last_picture(&[&head[..], &between, &slice[..len]].concat());
+            let (Some(alone), Some(after)) = (alone, after) else { continue };
+            if alone.poc != 4 || after.poc != 4 {
+                continue; // the cut slice started no picture
+            }
+            assert!(
+                alone.y == after.y && alone.u == after.u && alone.v == after.v,
+                "cabac {cabac}, cut at {len} of {}: old samples show",
+                slice.len()
+            );
         }
     }
 }

@@ -69,6 +69,11 @@ oracles and fixture generators.
   when luma and chroma are 8-bit, else `Plane::U16`, with `ChromaFormat` and both bit depths).
   `craft_video::TrackDecoder` uses `decode_pictures`.
 - Frame-level multithreading (see below).
+- Damaged input: macroblocks that no slice decoded (slice data lost or cut short, or broken off
+  inside a macroblock) are mid-gray, the same with any number of threads and whatever pictures
+  were decoded before (picture buffers are recycled, and their old samples never show). In an
+  MBAFF frame a missing macroblock beside a decoded field macroblock is gray on the lines of its
+  own parity.
 - Draft mode for reduced-resolution playback (off by default): non-reference pictures skip the
   deblocking filter and are flagged `Picture::draft`; every other picture stays bit-exact.
 
@@ -198,7 +203,10 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
 - Robustness: avcC input with pts round trip; randomly corrupted, truncated and garbage input never
   panics or deadlocks (single- and multi-threaded), also for 4:2:2 8- and 10-bit seeds (decoded
   with `decode_pictures`). libx264 codes no field pictures, so `hostile_field_pictures_never_panic`
-  (`synth_tests.rs`) damages a hand-built stream of them.
+  (`synth_tests.rs`) damages a hand-built stream of them. A picture with missing macroblocks (CAVLC
+  and CABAC, a slice that ends early or breaks off inside a macroblock, also in MBAFF frames) decodes
+  the same alone and after other pictures, with 1 and 4 threads, and an MBAFF P slice cut at every
+  length shows no old samples (`synth_tests.rs`).
 - Conformance (`tests/it/conformance.rs`): every fixture is decoded single-threaded, with 3 threads
   and with every core, and compared byte-for-byte with `ffmpeg -f rawvideo -pix_fmt yuv420p` (the
   4:2:2 and High 10 fixtures through `decode_pictures`, against `yuv422p`, `yuv422p10le` or

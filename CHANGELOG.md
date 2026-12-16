@@ -492,9 +492,9 @@ Breaking (migrate as shown):
 ### craft-video
 
 - Decode ProRes alpha coded only for the visible lines of a partial bottom row, preserving full-buffer terminal-difference compatibility.
-- Decode H.264 field pictures (PAFF), 4:2:0 and 4:2:2 at 8 to 10 bits, also mixed with frame pictures. A field pair
-  comes out as one woven frame and a single field with its lines repeated; `structure` on `h264::decode::Picture` and
-  `DecodedPicture` says which. MBAFF frames are still `Error::Unsupported`.
+- Decode H.264 field pictures (PAFF) and MBAFF frames, 4:2:0 and 4:2:2 at 8 to 10 bits, also mixed. A field pair comes
+  out as one woven frame and a single field with its lines repeated; `structure` on `h264::decode::Picture` and
+  `DecodedPicture` says which.
 - The order count of an H.264 frame missing from a `frame_num` gap follows 8.2.5.2 with `pic_order_cnt_type` 1 and 2, so
   a B picture after the gap finds its references.
 - An H.264 P frame decodes when the PPS default for list 1, which P slices do not use, is above 16 (a PPS made for
@@ -510,6 +510,8 @@ Breaking (migrate as shown):
   reference and the reference lists of frames read `mark`. No app builds any of the three or writes a marking. Only
   FilmCraft's VA-API decoder (`crates/platform/src/vaapi.rs` and `vaapi/h264.rs`) relies on the old refusal, at its
   next pin.
+- The H.264 deblocking filter leaves out a macroblock whose data is damaged instead of filtering the macroblocks beside
+  it against it.
 
 ### craft-win32: displays and their colour profiles
 

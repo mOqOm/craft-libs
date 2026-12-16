@@ -39,6 +39,14 @@ oracles and fixture generators.
   and MMCOs, direct prediction across frame and field structure, the chroma offset between fields
   of opposite parity and field deblocking follow the specification. A complementary field pair is
   output as one woven frame; a field without a second field is output with its lines repeated.
+- MBAFF frames (`mb_adaptive_frame_field_flag = 1`): macroblock pairs decoded as frame or field
+  pairs, with the flag coded or inferred for skipped pairs (7.4.4). Neighbours follow Table 6-4
+  (`mbaff_neighbour`); a field macroblock reads and writes every other line of its pair and
+  predicts from the fields of the reference frames (refIdx / 2, parity by refIdx % 2), with field
+  POCs for implicit weights and temporal direct, and the co-located macroblock of Tables 8-6 and
+  8-8 across frame and field pairs. Deblocking filters field macroblocks on their own lines, the
+  left edge of mixed pairs line by line and the top edge of a frame macroblock under a field pair
+  in two field passes (8.7).
 - Macroblocks: I (Intra 4x4 / 8x8 / 16x16, I_PCM), P (all partitions, P_8x8ref0, P_Skip),
   B (all partitions and sub-partitions, B_Skip, B_Direct_16x16, B_Direct_8x8), spatial and temporal
   direct prediction with/without `direct_8x8_inference`, constrained intra prediction.
@@ -161,8 +169,20 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
   specification separately from the decoder's, and ffmpeg checks the field pairs. Inter field
   macroblocks with residual data, the remaining block categories and larger pictures are covered
   only by the ITU-T H.264 conformance bitstreams with field pictures. Those are not in the
-  repository; they were decoded outside it and compared with ffmpeg (the fixtures below are
-  progressive libx264 streams).
+  repository; they were decoded outside it and compared with ffmpeg (libx264, which makes the
+  fixtures below, codes no field pictures).
+- MBAFF (`slicedec.rs`, `synth_tests.rs`, `intra.rs`): Table 6-4 is transcribed row by row into a
+  test and checked against `mbaff_neighbour` for every neighbour location, current macroblock
+  and kind and availability of the neighbouring pairs, for luma and chroma. Synthetic MBAFF
+  frames in CAVLC and CABAC (I_PCM field and frame pairs, P frames whose skipped pairs infer
+  their flag from the left pair, the pair above or neither, and copy from the field of their own
+  parity) are checked exactly and against ffmpeg at 1 and 3 threads. Chroma DC prediction with
+  only one half of the left column available (a field macroblock next to a frame pair with one
+  inter macroblock under constrained intra prediction) has a unit test. Intra and inter
+  prediction with residual data, implicit weights, direct modes and deblocking of MBAFF frames
+  are covered by the `mbaff_*` and `high*_mbaff_*` fixtures below and, outside the repository, by
+  the ITU-T conformance bitstreams with MBAFF (all 42 in 4:2:0 and 4:2:2, 8 and 10 bits, bit-exact
+  against ffmpeg at 1, 3 and 16 threads) and libx264 1080i and 576i MBAFF streams.
 - High 4:2:2 and High 10 (`synth_tests.rs`): I_PCM macroblocks of 8, 9 and 10 bits (luma and
   chroma depths equal or not) in 4:2:2 and 4:2:0, alone and between skipped macroblocks, CAVLC
   and CABAC; 4:2:2 field pictures, top or bottom field first, skipped from the other field (no
@@ -222,6 +242,9 @@ encoder is unavailable.
 | slices4 | testsrc2+noise 352x288 | slices=4 (CABAC) |
 | keyint10 | testsrc2+noise 352x288 | keyint=10 |
 | open_gop | testsrc2+noise 352x288 | open-gop, keyint=12, bframes=3 |
+| mbaff_tff | testsrc2+noise, interlaced 352x288 | MBAFF top field first, b-pyramid, weightb, ref=3 |
+| mbaff_bff_cavlc_temporal | mandelbrot+noise, interlaced 352x288 | MBAFF bottom field first, CAVLC, temporal direct, slices=3 |
+| mbaff_constrained_intra | testsrc2+noise, interlaced 350x280 | MBAFF, constrained-intra, cqm=jvt, cropping |
 | constrained_intra | testsrc2+noise 352x288 | constrained-intra |
 | no8x8dct | testsrc2+noise 352x288 | 8x8dct=0 |
 | qp50 | testsrc2+noise 352x288 | QP 50 |
@@ -234,14 +257,17 @@ encoder is unavailable.
 | high422_intra_cavlc | testsrc2+noise 352x288 | High 4:2:2 8-bit, CAVLC, intra, no 8x8 transform |
 | high422_intra_cqm | mandelbrot+noise 352x288 | High 4:2:2 8-bit, intra, cqm=jvt |
 | high422_bpyramid | testsrc2+noise 352x288 | High 4:2:2 8-bit, bframes=3, b-pyramid, ref=3 |
+| high422_mbaff_bff_cavlc | testsrc2+noise 352x288 | High 4:2:2 8-bit, MBAFF bottom field first, CAVLC |
 | high422_10_bpyramid | testsrc2+noise 352x288 | High 4:2:2 10-bit, bframes=3, b-pyramid, weightb |
 | high422_10_cavlc_temporal | mandelbrot+noise 352x288 | High 4:2:2 10-bit, CAVLC, temporal direct, no 8x8 |
 | high422_10_weightp | testsrc2 fade 352x288 | High 4:2:2 10-bit, weightp=2 |
 | high422_10_slices_deblock | testsrc2+noise 352x288 | High 4:2:2 10-bit, slices=4, deblock=3,3, chroma QP offset −4 |
 | high422_10_qp_low_cavlc | mandelbrot+noise 176x144 | High 4:2:2 10-bit, CAVLC, QP −11 |
 | high422_10_qp_high | testsrc2+noise 352x288 | High 4:2:2 10-bit, QP 51, chroma QP offset 6 |
+| high422_10_mbaff_tff | testsrc2+noise 352x288 | High 4:2:2 10-bit, MBAFF top field first |
 | high422_10_crop_350x285 | testsrc2+noise 350x285 | High 4:2:2 10-bit, cropping of an odd height |
 | high10_bpyramid | testsrc2+noise 352x288 | High 10, b-pyramid, weightp=2 |
+| high10_mbaff_cavlc | mandelbrot+noise 352x288 | High 10, MBAFF, CAVLC |
 
 `cargo test --release -p craft-video --features h264-decode,threads --test it h264_decode::conformance::coverage_report -- --ignored --nocapture`
 prints which coding tools each fixture exercises.
@@ -289,8 +315,6 @@ file (any supported format, samples above 8 bits as 16-bit little-endian); `H264
 
 ## Known gaps
 
-- MBAFF (`mb_adaptive_frame_field_flag = 1`): frame pictures of such streams return
-  `Error::Unsupported`.
 - 4:4:4 (High 4:4:4 Predictive, also `separate_colour_plane_flag`), monochrome (4:0:0), bit
   depths above 10 and lossless (`qpprime_y_zero_transform_bypass`) return `Error::Unsupported`;
   `Decoder::decode` returns 8-bit 4:2:0 pictures only (use `decode_pictures` for the rest).

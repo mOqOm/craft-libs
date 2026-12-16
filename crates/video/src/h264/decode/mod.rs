@@ -1,8 +1,8 @@
 //! Clean-room pure-Rust H.264 / AVC decoder, implemented from ITU-T Rec. H.264 (ISO/IEC 14496-10).
 //!
-//! Supported: frame and field pictures (not MBAFF frames), 4:2:0 and 4:2:2 at 8 to 10 bits, Baseline / Main /
-//! High / High 10 / High 4:2:2 profiles — CAVLC and CABAC, I/P/B slices, 8x8 transform, custom scaling
-//! matrices, weighted prediction, spatial/temporal direct, multiple slices, long-term references and all MMCOs,
+//! Supported: frame, field and MBAFF coding, 4:2:0 and 4:2:2 at 8 to 10 bits, Baseline / Main / High /
+//! High 10 / High 4:2:2 profiles — CAVLC and CABAC, I/P/B slices, 8x8 transform, custom scaling matrices,
+//! weighted prediction, spatial/temporal direct, multiple slices, long-term references and all MMCOs,
 //! deblocking.
 //!
 //! [`Decoder::decode`] returns 8-bit 4:2:0 [`Picture`]s. [`Decoder::decode_pictures`] also decodes
